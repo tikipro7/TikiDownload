@@ -1,33 +1,50 @@
 # TikiDownload
 
-### Advanced Download Manager for iOS
+**Gestor avanzado de descargas para iOS.**
 
-TikiDownload es un gestor avanzado de descargas desarrollado de forma nativa para iOS, enfocado en el rendimiento, la estabilidad y la administración eficiente de archivos de gran tamaño.
+TikiDownload es una aplicación nativa para iPhone desarrollada en Swift y SwiftUI, diseñada para ofrecer descargas de alto rendimiento, administración eficiente de archivos y una experiencia de usuario moderna.
 
-El proyecto tiene como objetivo proporcionar una alternativa a los gestores de descargas tradicionales, mediante un motor de transferencias multihilo y una interfaz moderna inspirada en Liquid Glass.
+Su motor de descarga multihilo adaptativo permite gestionar archivos de gran tamaño, optimizando el uso de la conexión, la memoria y el almacenamiento del dispositivo.
 
 ## Características principales
 
-- Motor de descargas con múltiples conexiones simultáneas.
-- Gestión adaptativa de conexiones.
-- Pausa y reanudación de transferencias.
-- Compatibilidad con archivos de gran tamaño.
-- Descargas en segundo plano.
+- Motor de descarga multihilo adaptativo.
+- Soporte para descargas de gran tamaño, incluyendo archivos superiores a 60 GB.
+- Pausa y reanudación de descargas.
 - Navegador web integrado con múltiples pestañas.
-- Monitorización de velocidad y progreso en tiempo real.
-- Estimación del tiempo restante.
-- Integración nativa con Live Activities y Dynamic Island.
-- Indicador circular de progreso.
-- Validación de segmentos mediante ETag e If-Range.
-- Gestión automática de errores HTTP 429.
-- Selección de carpetas de almacenamiento.
-- Administración y limpieza de caché.
-- Personalización de apariencia e idioma.
-- Notificaciones de finalización.
+- Detección automática de enlaces de descarga.
+- Conservación del nombre original de los archivos.
+- Selección de carpetas de destino.
+- Integración con la aplicación Archivos de iOS.
+- Velocidad, progreso, tiempo restante e hilos activos en tiempo real.
+- Gestión inteligente de errores HTTP 429.
+- Live Activities y Dynamic Island.
+- Notificaciones de descargas completadas.
+- Interfaz con diseño Liquid Glass.
+- Personalización de colores e idioma.
+- Administración de almacenamiento y caché.
 
-## Arquitectura y tecnologías
+## Sistema inteligente de recuperación
 
-TikiDownload está desarrollado utilizando tecnologías nativas del ecosistema Apple:
+TikiDownload incorpora un centro de recuperación diseñado para rescatar descargas interrumpidas, incluso cuando las tareas originales de red ya no están disponibles.
+
+- Detección de segmentos almacenados localmente.
+- Recuperación manual y automática.
+- Ensamblado asíncrono de archivos.
+- Procesamiento mediante bloques de memoria de 1 MB.
+- Verificación del tamaño y orden de los segmentos.
+- Protección contra ensamblados duplicados.
+- Limpieza segura de archivos temporales.
+- Exportación de diagnósticos técnicos.
+- Visualización del progreso, velocidad de escritura y tiempo restante.
+
+## Versión 1.7.28 — Async Recovery
+
+Esta actualización introduce un sistema de ensamblado asíncrono orientado a reducir el consumo de memoria y evitar bloqueos de la interfaz durante la finalización de archivos de gran tamaño.
+
+El nuevo sistema permite recuperar archivos pendientes de ensamblado sin necesidad de reiniciar completamente la descarga, siempre que los segmentos necesarios permanezcan disponibles.
+
+## Tecnologías
 
 - Swift
 - SwiftUI
@@ -35,36 +52,26 @@ TikiDownload está desarrollado utilizando tecnologías nativas del ecosistema A
 - WebKit
 - ActivityKit
 - WidgetKit
+- Swift Concurrency
 - Foundation
+- Xcode
 
-## Compilación
+## Objetivos del proyecto
 
-El proyecto incluye un script de compilación automatizada que permite generar una IPA sin firmar desde Terminal en macOS, sin necesidad de utilizar la interfaz gráfica de Xcode.
+- Maximizar el rendimiento de las descargas.
+- Reducir el consumo de memoria RAM.
+- Mejorar la estabilidad durante transferencias de gran tamaño.
+- Evitar la pérdida de progreso ante cierres inesperados.
+- Ofrecer una experiencia completamente integrada con iOS.
 
-## Versión actual
+## Estado del desarrollo
 
-**TikiDownload v1.7.23**
+- **Versión actual:** 1.7.28
+- **Nombre de versión:** Async Recovery
+- **Plataforma:** iOS
+- **Arquitectura:** ARM64
+- **Estado:** Desarrollo activo
 
-Build 1723
+TikiDownload continúa evolucionando mediante optimizaciones de rendimiento, estabilidad y recuperación de archivos.
 
-## Desarrollo futuro
-
-- Optimización dinámica del motor de descargas.
-- Aprendizaje del rendimiento por servidor.
-- Recuperación persistente de transferencias.
-- Monitorización individual de conexiones.
-- Gráficas de rendimiento en tiempo real.
-- Administrador avanzado de archivos.
-- Descompresión de archivos.
-- Gestión inteligente de colas.
-- Optimización del consumo de memoria y energía.
-
-## Estado del proyecto
-
-TikiDownload se encuentra en desarrollo activo. Cada actualización está orientada a mejorar el rendimiento, la estabilidad, la compatibilidad y la experiencia de usuario.
-
-El funcionamiento de determinadas características está sujeto a las capacidades del servidor y a las restricciones del sistema operativo iOS.
-
----
-
-**TikiDownload — Performance, Stability and Control.**
+**Desarrollado por Tiki.**
