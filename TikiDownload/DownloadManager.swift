@@ -29,6 +29,8 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let data = try? Data(contentsOf: recoveryURL(id)) else { return nil }
         return try? JSONDecoder().decode(RecoveryRecord.self, from: data)
     }
+    private var assembling = Set<UUID>()
+    private var reservedNames = Set<String>()
     private var preparing = Set<UUID>()
     private var pauseTransition = Set<UUID>()
     private var requestHeadersByID: [UUID: [String: String]] = [:]
@@ -73,6 +75,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// aparece en Archivos > En mi iPhone > TikiDownload > Downloads.
 
     func selectDownloadsFolder(_ url: URL) throws {
+        guard assembling.isEmpty else { throw NSError(domain: "TikiDownload", code: 40, userInfo: [NSLocalizedDescriptionKey: "Espera a que termine el ensamblado."]) }
         // Keep the security-scoped grant alive for as long as this destination is selected.
         let didStartAccess = url.startAccessingSecurityScopedResource()
 
@@ -139,6 +142,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func resetDownloadsFolder() {
+        guard assembling.isEmpty else { return }
         if selectedFolderAccessActive, let selectedFolderURL {
             selectedFolderURL.stopAccessingSecurityScopedResource()
         }
@@ -180,6 +184,72 @@ final class DownloadManager: NSObject, ObservableObject {
         cacheBytes = total
     }
 
+    @Published private(set) var recoveryReport = ""
+    @Published private(set) var recoveryReadyIDs: [UUID] = []
+
+    private func localParts(_ item: DownloadItem) -> [Int: URL]? {
+        guard let total = item.expectedBytes, total > 0 else { return nil }
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
+        let prefix = ".\(item.id.uuidString).part"
+        var parts: [Int: URL] = [:]
+        for file in files where file.lastPathComponent.hasPrefix(prefix) {
+            guard let n = Int(file.lastPathComponent.dropFirst(prefix.count)), n >= 0, n < 16 else { return nil }
+            parts[n] = file
+        }
+        let count = parts.count
+        guard count > 1, count <= 16 else { return nil }
+        if let record = recoveryRecord(item.id) {
+            guard record.total == total, record.count == count, record.url == item.sourceURL.absoluteString else { return nil }
+        }
+        let chunk = total / Int64(count)
+        for n in 0..<count {
+            guard let file = parts[n], let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true,
+                  Int64(values.fileSize ?? -1) == (n == count - 1 ? total - Int64(n) * chunk : chunk) else { return nil }
+        }
+        guard let first = parts[0], !isHTMLFile(at: first), hasValidZipSignature(at: first, fileName: item.fileName) else { return nil }
+        return parts
+    }
+
+    func scanRecovery() {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TikiDownloadIncoming")
+        var lines: [String] = []
+        recoveryReadyIDs = []
+        for root in [downloadsDirectory, support] {
+            lines.append("Carpeta: \(root.path)")
+            if let entries = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
+                for case let file as URL in entries {
+                    guard let v = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true else { continue }
+                    let name = file.lastPathComponent
+                    guard root == support || name.hasPrefix(".") || file.path.contains("/.incoming/") else { continue }
+                    lines.append("\(file.path) | \(v.fileSize ?? 0) bytes")
+                }
+            }
+        }
+        for item in items where item.state == .paused || item.state == .failed {
+            let ready = localParts(item) != nil
+            if ready { recoveryReadyIDs.append(item.id) }
+            lines.append("\(item.fileName) | \(item.id) | segmentos compatibles: \(ready ? "sí" : "no") | identidad ETag registrada: \(recoveryRecord(item.id) != nil ? "sí" : "no")")
+        }
+        recoveryReport = lines.joined(separator: "\n")
+        refreshCacheSize()
+    }
+
+    func recoverFromDisk(_ id: UUID) {
+        guard taskInfo.isEmpty, preparing.isEmpty, activeCount == 0,
+              !items.contains(where: { $0.state == .verifying }),
+              let item = items.first(where: { $0.id == id }), let total = item.expectedBytes,
+              let parts = localParts(item) else { lastMessage = "No hay segmentos compatibles o existen tareas activas."; return }
+        expectedByID[id] = total
+        segmentCountByID[id] = parts.count
+        finishedSegments[id] = parts
+        pendingSegments[id] = 0
+        activeThreadsByID[id] = 0
+        finishIfReady(id)
+        scanRecovery()
+    }
+
     var formattedCacheSize: String {
         ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
     }
@@ -187,7 +257,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Borra solo temporales/segmentos; nunca toca descargas terminadas.
     /// Se bloquea mientras haya transferencias activas para no borrar archivos en uso.
     func clearCache() {
-        guard activeCount == 0, preparing.isEmpty else {
+        guard activeCount == 0, preparing.isEmpty, taskInfo.isEmpty, !items.contains(where: { $0.state == .verifying || (($0.state == .paused || $0.state == .failed) && $0.receivedBytes > 0) }) else {
             lastMessage = "Pausa o termina las descargas antes de limpiar la caché."
             return
         }
@@ -581,6 +651,7 @@ final class DownloadManager: NSObject, ObservableObject {
     // Primero consulta al servidor. Si admite HTTP byte ranges, divide el archivo
     // en cuatro partes y las descarga simultáneamente. Si no, usa una sola tarea.
     private func prepareDownload(_ id: UUID) {
+        guard !assembling.contains(id) else { return }
         guard let item = items.first(where: { $0.id == id }), !preparing.contains(id) else { return }
         preparing.insert(id)
 
@@ -766,11 +837,37 @@ final class DownloadManager: NSObject, ObservableObject {
         finishIfReady(id)
     }
 
+    // Only reuse locally validated complete parts with a persisted identity record.
+    private func recoverCompleteSegments(_ id: UUID) -> Bool {
+        guard !assembling.contains(id), let item = items.first(where: { $0.id == id }),
+              let record = recoveryRecord(id), record.count > 1, record.count <= 16,
+              record.total > 0, record.total == item.expectedBytes,
+              record.url == item.sourceURL.absoluteString else { return false }
+        var parts: [Int: URL] = [:]
+        let chunk = record.total / Int64(record.count)
+        for n in 0..<record.count {
+            let part = segmentURL(id, n)
+            let length = n == record.count - 1 ? record.total - Int64(n) * chunk : chunk
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber,
+                  size.int64Value == length else { return false }
+            parts[n] = part
+        }
+        expectedByID[id] = record.total
+        segmentCountByID[id] = record.count
+        finishedSegments[id] = parts
+        pendingSegments[id] = 0
+        activeThreadsByID[id] = 0
+        finishIfReady(id)
+        return true
+    }
+
     func begin(_ id: UUID) { prepareDownload(id) }
     func resume(_ id: UUID) {
+        guard !assembling.contains(id) else { return }
         guard let index = items.firstIndex(where: { $0.id == id }), !pauseTransition.contains(id) else { return }
         let ids = Set(taskInfo.filter { $0.value.itemID == id }.map(\.key))
         if ids.isEmpty {
+            if recoverCompleteSegments(id) { return }
             if items[index].receivedBytes > 0 {
                 items[index].errorMessage = "No hay tareas recuperables. Se conserva el progreso registrado; elimina la descarga solo si deseas reiniciar."
                 lastMessage = items[index].errorMessage
@@ -806,6 +903,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(_ id: UUID) {
+        guard !assembling.contains(id) else { return }
         guard let i = items.firstIndex(where: { $0.id == id }), !pauseTransition.contains(id), items[i].state != .paused else { return }
         let ids = Set(taskInfo.filter { $0.value.itemID == id }.map(\.key))
         items[i].state = .paused
@@ -829,6 +927,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        guard !assembling.contains(id) else { return }
         removeProgressNotification(for: id)
         let ids = taskInfo.filter { $0.value.itemID == id }.map(\.key)
         session.getAllTasks { tasks in tasks.filter { ids.contains($0.taskIdentifier) }.forEach { $0.cancel() } }
@@ -959,6 +1058,13 @@ final class DownloadManager: NSObject, ObservableObject {
                           let item = self.items.first(where: { $0.sourceURL == url && $0.state == .downloading }) else { continue }
                     self.taskInfo[task.taskIdentifier] = TaskInfo(itemID: item.id, segment: 0)
                 }
+                // Only auto-recover when the system has no outstanding transfers.
+                if tasks.isEmpty {
+                    let paused = self.items.filter { $0.state == .paused }
+                    for item in paused {
+                        if self.recoveryRecord(item.id) != nil { _ = self.recoverCompleteSegments(item.id) }
+                    }
+                }
             }
         }
     }
@@ -1014,8 +1120,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func hasValidZipSignature(at url: URL, fileName: String) -> Bool {
-        guard (fileName as NSString).pathExtension.lowercased() == "zip",
-              let handle = try? FileHandle(forReadingFrom: url) else { return true }
+        guard ["zip", "ipa"].contains((fileName as NSString).pathExtension.lowercased()) else { return true }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         let prefix = (try? handle.read(upToCount: 4)) ?? Data()
         // ZIP local file header, empty archive or spanning marker.
@@ -1038,78 +1144,94 @@ final class DownloadManager: NSObject, ObservableObject {
               let segments = finishedSegments[id],
               segments.count == (segmentCountByID[id] ?? 1) else { return }
 
-        items[itemIndex].state = .verifying
-        updateProgressNotification(for: id, force: true)
-        saveItems()
-
+        guard assembling.insert(id).inserted else { return }
+        let count = segmentCountByID[id] ?? 1
         let finalName = uniqueFileName(items[itemIndex].fileName)
+        reservedNames.insert(finalName)
         let destination = downloadsDirectory.appendingPathComponent(finalName)
         let assemblyURL = downloadsDirectory.appendingPathComponent(".\(id.uuidString).assembling")
-
-        do {
-            // Never assemble directly into the final filename. If iOS closes the app,
-            // the temporary file is recognizable and the verified parts remain intact.
-            try? FileManager.default.removeItem(at: assemblyURL)
-            guard FileManager.default.createFile(atPath: assemblyURL.path, contents: nil) else {
-                throw NSError(domain: "TikiDownload", code: 31,
-                              userInfo: [NSLocalizedDescriptionKey: "No se pudo crear el archivo temporal de ensamblado."])
-            }
-
-            let output = try FileHandle(forWritingTo: assemblyURL)
+        items[itemIndex].state = .verifying
+        items[itemIndex].localFileName = finalName
+        items[itemIndex].progress = 0
+        items[itemIndex].speedBytesPerSecond = nil
+        items[itemIndex].estimatedSecondsRemaining = nil
+        saveItems()
+        updateProgressNotification(for: id, force: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.assembling.remove(id); self.reservedNames.remove(finalName); self.scanRecovery() }
             do {
-                for n in 0..<(segmentCountByID[id] ?? 1) {
-                    guard let part = segments[n] else {
-                        throw NSError(domain: "TikiDownload", code: 10,
-                                      userInfo: [NSLocalizedDescriptionKey: "Falta el segmento \(n + 1)."])
+                let actual = try await Task.detached(priority: .utility) {
+                    let fm = FileManager.default
+                    try? fm.removeItem(at: assemblyURL)
+                    guard fm.createFile(atPath: assemblyURL.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                    let output = try FileHandle(forWritingTo: assemblyURL)
+                    defer { try? output.close() }
+                    var written: Int64 = 0
+                    let start = Date()
+                    var last = start
+                    for n in 0..<count {
+                        guard let part = segments[n] else { throw CocoaError(.fileReadNoSuchFile) }
+                        let input = try FileHandle(forReadingFrom: part)
+                        defer { try? input.close() }
+                        while true {
+                            let bytes = try autoreleasepool { () throws -> Int in
+                                let data = try input.read(upToCount: 1024 * 1024) ?? Data()
+                                if !data.isEmpty { try output.write(contentsOf: data) }
+                                return data.count
+                            }
+                            if bytes == 0 { break }
+                            written += Int64(bytes)
+                            let now = Date()
+                            if now.timeIntervalSince(last) >= 0.5 {
+                                last = now
+                                let done = written
+                                let speed = Double(done) / max(0.1, now.timeIntervalSince(start))
+                                await self.reportAssembly(id, done: done, total: total, speed: speed)
+                            }
+                        }
                     }
-                    let input = try FileHandle(forReadingFrom: part)
-                    defer { try? input.close() }
-                    while true {
-                        let data = try input.read(upToCount: 4 * 1024 * 1024) ?? Data()
-                        if data.isEmpty { break }
-                        try output.write(contentsOf: data)
-                    }
+                    try output.synchronize()
+                    let actual = ((try fm.attributesOfItem(atPath: assemblyURL.path)[.size]) as? NSNumber)?.int64Value ?? -1
+                    guard actual == total else { throw CocoaError(.fileReadCorruptFile) }
+                    try fm.moveItem(at: assemblyURL, to: destination)
+                    return actual
+                }.value
+                guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+                self.items[i].receivedBytes = actual
+                self.items[i].expectedBytes = total
+                self.items[i].progress = 1
+                self.items[i].state = .completed
+                self.items[i].errorMessage = nil
+                self.items[i].speedBytesPerSecond = nil
+                self.items[i].estimatedSecondsRemaining = 0
+                self.rateLimitRetries[id] = nil
+                self.taskReceivedBytes[id] = nil
+                self.progressSamples[id] = nil
+                // Never delete source parts unless the completed metadata is durable.
+                if let data = try? JSONEncoder().encode(self.items), (try? data.write(to: self.metadataURL, options: .atomic)) != nil {
+                    self.cleanSegments(id)
                 }
-                try output.synchronize()
-                try output.close()
+                self.postCompletionNotification(for: id)
+                if #available(iOS 16.2, *) { self.endLiveActivity(for: id, finalStatus: "Descarga completada") }
             } catch {
-                try? output.close()
-                throw error
+                try? FileManager.default.removeItem(at: assemblyURL)
+                guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+                self.items[i].state = .paused
+                self.items[i].progress = 0.999
+                self.items[i].speedBytesPerSecond = nil
+                self.items[i].estimatedSecondsRemaining = nil
+                self.items[i].errorMessage = "Ensamblado interrumpido; segmentos conservados: \(error.localizedDescription)"
+                self.saveItems()
             }
-
-            let actual = ((try FileManager.default.attributesOfItem(atPath: assemblyURL.path)[.size]) as? NSNumber)?.int64Value ?? -1
-            guard actual == total else {
-                throw NSError(domain: "TikiDownload", code: 32,
-                              userInfo: [NSLocalizedDescriptionKey: "Archivo incompleto: se esperaban \(total) bytes y se recibieron \(actual)."])
-            }
-
-            // Atomic rename within the same directory: the final file is either absent or complete.
-            try FileManager.default.moveItem(at: assemblyURL, to: destination)
-
-            items[itemIndex].localFileName = finalName
-            rateLimitRetries[id] = nil
-            items[itemIndex].receivedBytes = actual
-            items[itemIndex].expectedBytes = total
-            items[itemIndex].progress = 1
-            items[itemIndex].state = .completed
-        rateLimitRetries[id] = nil
-            items[itemIndex].errorMessage = nil
-            items[itemIndex].speedBytesPerSecond = nil
-            items[itemIndex].estimatedSecondsRemaining = 0
-            taskReceivedBytes[id] = nil
-            progressSamples[id] = nil
-            cleanSegments(id)
-            saveItems()
-            postCompletionNotification(for: id)
-            if #available(iOS 16.2, *) { endLiveActivity(for: id, finalStatus: "Descarga completada") }
-        } catch {
-            // Keep the verified segment files for recovery/retry. Only discard the
-            // incomplete assembly scratch file; never delete the user's final file.
-            try? FileManager.default.removeItem(at: assemblyURL)
-            items[itemIndex].state = .paused
-            items[itemIndex].errorMessage = "La descarga llegó al ensamblado, pero se interrumpió. Los segmentos se conservaron para recuperarla: \(error.localizedDescription)"
-            saveItems()
         }
+    }
+
+    private func reportAssembly(_ id: UUID, done: Int64, total: Int64, speed: Double) {
+        guard let i = items.firstIndex(where: { $0.id == id }), assembling.contains(id) else { return }
+        items[i].progress = min(0.999, Double(done) / Double(total))
+        items[i].speedBytesPerSecond = speed
+        items[i].estimatedSecondsRemaining = Int(Double(max(0, total - done)) / max(1, speed))
     }
 
     /// Reconcile a crash that happened after the final file was moved but before
@@ -1171,7 +1293,7 @@ final class DownloadManager: NSObject, ObservableObject {
             for scratch in files where scratch.lastPathComponent.hasPrefix(".") && scratch.lastPathComponent.hasSuffix(".assembling") {
                 let token = String(scratch.lastPathComponent.dropFirst().dropLast(".assembling".count))
                 guard let id = UUID(uuidString: token),
-                      let index = items.firstIndex(where: { $0.id == id }),
+                      let index = items.firstIndex(where: { $0.id == id && $0.state != .completed }),
                       let expected = items[index].expectedBytes,
                       Int64((try? scratch.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1) == expected else {
                     try? fm.removeItem(at: scratch)
@@ -1203,7 +1325,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let ext = (cleaned as NSString).pathExtension
         var candidate = cleaned
         var number = 2
-        while FileManager.default.fileExists(atPath: downloadsDirectory.appendingPathComponent(candidate).path) {
+        while reservedNames.contains(candidate) || FileManager.default.fileExists(atPath: downloadsDirectory.appendingPathComponent(candidate).path) {
             candidate = ext.isEmpty ? "\(base)-\(number)" : "\(base)-\(number).\(ext)"
             number += 1
         }
@@ -1227,16 +1349,28 @@ extension DownloadManager: URLSessionDownloadDelegate {
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         // URLSession elimina su URL temporal al salir de este callback.
         // Moverlo inmediatamente a Documents evita que el hilo principal reciba una ruta ya borrada.
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let stagingDirectory = documents.appendingPathComponent("Downloads/.incoming", isDirectory: true)
+        let fm = FileManager.default
+        // Use private Application Support, not a user-visible or cache-cleanable folder.
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let stagingDirectory = support.appendingPathComponent("TikiDownloadIncoming", isDirectory: true)
         let stagingURL = stagingDirectory.appendingPathComponent(UUID().uuidString + ".download")
         do {
-            try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: location, to: stagingURL)
+            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            do {
+                try fm.moveItem(at: location, to: stagingURL)
+            } catch {
+                // A rename can fail across volumes/providers. Copy synchronously while
+                // URLSession still owns the source; never load the entire file into RAM.
+                guard fm.fileExists(atPath: location.path) else { throw error }
+                try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+                try fm.copyItem(at: location, to: stagingURL)
+            }
         } catch {
+            try? fm.removeItem(at: stagingURL)
+            let detail = "\(error.localizedDescription) · origen presente: \(fm.fileExists(atPath: location.path)) · carpeta presente: \(fm.fileExists(atPath: stagingDirectory.path))"
             Task { @MainActor in
                 if let info = self.taskInfo[downloadTask.taskIdentifier] {
-                    self.fail(info.itemID, reason: "iOS no permitió conservar el archivo temporal: \(error.localizedDescription)")
+                    self.fail(info.itemID, reason: "No se pudo conservar el temporal de iOS: \(detail)")
                 }
             }
             return
@@ -1317,8 +1451,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.updateAggregateProgress(for: id)
                     self.finishIfReady(id)
                 } catch {
-                    try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "No se pudo guardar el segmento \(info.segment + 1): \(error.localizedDescription)")
+                    self.fail(id, reason: "Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el segmento \(info.segment + 1): \(error.localizedDescription)")
                 }
             } else {
                 let expected = self.expectedByID[id] ?? (downloadTask.response?.expectedContentLength ?? -1)
@@ -1361,8 +1494,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.saveItems()
                     self.postCompletionNotification(for: id)
                 } catch {
-                    try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "No se pudo guardar el archivo final: \(error.localizedDescription)")
+                    self.fail(id, reason: "Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el archivo final: \(error.localizedDescription)")
                 }
             }
         }

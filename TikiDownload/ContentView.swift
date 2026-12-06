@@ -37,6 +37,8 @@ private struct SettingsView: View {
     @EnvironmentObject private var manager: DownloadManager
     @Environment(\.dismiss) private var dismiss
     @State private var confirmClearCache = false
+    @State private var recoverySelection: UUID?
+    @State private var confirmRecovery = false
     @State private var showingFolderPicker = false
     @State private var folderPickerAlert = false
     @State private var folderPickerMessage = ""
@@ -49,7 +51,7 @@ private struct SettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(settings.text("Ajustes", "Settings")).font(.largeTitle.bold())
-                            Text("TikiDownload · v1.7.23 (1723)").foregroundStyle(.secondary)
+                            Text("TikiDownload · v1.7.28 (1725)").foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button { dismiss() } label: {
@@ -157,11 +159,33 @@ private struct SettingsView: View {
                         }
                     }
 
+                    settingsGroup("CENTRO DE RECUPERACIÓN") {
+                        Button("Analizar archivos temporales") { manager.scanRecovery() }
+                            .buttonStyle(.bordered)
+                        ForEach(manager.recoveryReadyIDs, id: \.self) { id in
+                            Button("Recuperar: " + (manager.items.first(where: { $0.id == id })?.fileName ?? id.uuidString)) {
+                                recoverySelection = id
+                                confirmRecovery = true
+                            }.buttonStyle(.borderedProminent)
+                        }
+                        ForEach(manager.items.filter { $0.state == .verifying }) { item in
+                            VStack(alignment: .leading) {
+                                Text(item.fileName).font(.caption)
+                                ProgressView(value: item.progress)
+                                Text("Ensamblando: \(Int(item.progress * 100))% · \(item.formattedSpeed) · \(item.formattedETA)").font(.caption)
+                            }
+                        }
+                        if !manager.recoveryReport.isEmpty {
+                            ShareLink(item: manager.recoveryReport) { Label("Exportar diagnóstico", systemImage: "square.and.arrow.up") }
+                            Text(manager.recoveryReport).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
+                    }
+
                     settingsGroup(settings.text("ACERCA DE", "ABOUT")) {
                         HStack {
                             Label("TikiDownload", systemImage: "arrow.down.circle")
                             Spacer()
-                            Text("v1.7.23").foregroundStyle(.secondary)
+                            Text("v1.7.28").foregroundStyle(.secondary)
                         }
                         Text(settings.text("Navegador y gestor de descargas", "Browser and download manager"))
                             .font(.footnote).foregroundStyle(.secondary)
@@ -169,6 +193,12 @@ private struct SettingsView: View {
                 }
                 .padding(20)
             }
+        }
+        .alert("Recuperar segmentos locales", isPresented: $confirmRecovery) {
+            Button("Cancelar", role: .cancel) { }
+            Button("Ensamblar") { if let id = recoverySelection { manager.recoverFromDisk(id) } }
+        } message: {
+            Text("Se comprobaron UUID, orden y tamaños. Sin ETag registrado no se puede confirmar la identidad remota. Comprueba el archivo resultante antes de usarlo.")
         }
         .tint(settings.accent)
         .preferredColorScheme(settings.colorScheme)
@@ -520,6 +550,9 @@ private struct DownloadRow: View {
                 }
                 .font(.caption2).foregroundStyle(settings.mutedForeground)
 
+                if item.state == .verifying {
+                    Text("Ensamblando: \(Int(item.progress * 100))% · \(item.formattedSpeed) · \(item.formattedETA)").font(.caption2)
+                }
                 if item.state == .downloading {
                     HStack(spacing: 6) {
                         Image(systemName: "speedometer").foregroundStyle(managerAccent)

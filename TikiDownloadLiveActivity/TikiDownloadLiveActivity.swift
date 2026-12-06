@@ -23,6 +23,11 @@ struct DownloadRing: View {
 }
 
 struct TikiDownloadLiveActivityWidget: Widget {
+    private static func speed(_ bytes: Double) -> String {
+        if bytes >= 1_000_000 { return String(format: "%.1f MB/s", bytes / 1_000_000) }
+        return String(format: "%.0f KB/s", max(0, bytes) / 1_000)
+    }
+
     private static func duration(_ seconds: Int) -> String {
         let h = seconds / 3600
         let m = (seconds % 3600) / 60
@@ -72,25 +77,34 @@ struct TikiDownloadLiveActivityWidget: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    DownloadRing(progress: context.state.progress).frame(width: 42, height: 42)
+                    DownloadRing(progress: context.state.progress)
+                        .frame(width: 28, height: 28)
+                        .padding(.leading, 6)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(String(format: "%.2f%%", context.state.progress * 100)).monospacedDigit()
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    Text(context.attributes.fileName).lineLimit(1)
+                    Text(String(format: "%.2f%%", context.state.progress * 100))
+                        .font(.caption.weight(.semibold)).monospacedDigit()
+                        .padding(.trailing, 6)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ProgressView(value: min(1, max(0, context.state.progress)))
-                            .progressViewStyle(.linear)
-                            .tint(.cyan)
-                        HStack {
-                            Text(String(format: "%.1f MB/s", context.state.speedBytesPerSecond / 1_000_000))
-                            Spacer()
+                    VStack(spacing: 4) {
+                        Text(context.attributes.fileName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 8) {
+                            Text(Self.speed(context.state.speedBytesPerSecond))
+                            Text("·")
                             Text("\(context.state.threads) hilos")
-                        }.font(.caption2)
+                        }
+                        .font(.caption2).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .foregroundStyle(.secondary)
+                        ProgressView(value: min(1, max(0, context.state.progress)))
+                            .progressViewStyle(.linear).tint(.cyan)
+                            .padding(.horizontal, 12)
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 8)
                 }
             } compactLeading: {
                 DownloadRing(progress: context.state.progress).frame(width: 24, height: 24)

@@ -6,3 +6,6 @@
 - Si un segmento recibe HTTP 429, cancela las otras conexiones, limpia segmentos parciales y reintenta con una sola conexión tras espera exponencial / `Retry-After`.
 - Limita los reintentos automáticos a cuatro; si persiste el 429, muestra el motivo sin marcar completado.
 - La comprobación de firma ZIP usa ahora el nombre final, no la extensión temporal `.download`.
+
+## v1.7.25
+Expanded Dynamic Island: centered metrics, compact ring, middle truncation and inset progress bar. Download engine unchanged.
