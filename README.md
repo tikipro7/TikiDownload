@@ -226,4 +226,7 @@ Las nuevas funciones de recuperación, transferencia directa y TikiArchive requi
 
 ---
 
+**Instagram:** [@t_i_k_i_o_k](https://instagram.com/t_i_k_i_o_k)
+**X:** [@t_i_k_i_o_k](https://x.com/t_i_k_i_o_k)
+
 © 2026 Tiki. Todos los derechos reservados. All rights reserved.
