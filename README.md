@@ -226,4 +226,4 @@ Las nuevas funciones de recuperación, transferencia directa y TikiArchive requi
 
 ---
 
-© 2026 Tiki. Todos los derechos reservados.
+© 2026 Tiki. Todos los derechos reservados. All rights reserved.
