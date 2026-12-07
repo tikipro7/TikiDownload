@@ -51,6 +51,12 @@ static int zip_end_present(const char **paths) {
 int td_extract(const char **paths, const char *root, const char *password,
                td_archive_progress progress, void *context, char *error, size_t error_size) {
     if (!paths || !paths[0] || !zip_end_present(paths)) { seterr(error,error_size,"Incomplete ZIP: missing final directory"); return -1; }
+    // iOS exposes its container through /var -> /private/var. Resolve only
+    // the trusted, freshly created staging root; never resolve archive entries.
+    // Keep libarchive's symlink/traversal checks enabled for every output.
+    char *canonical_root=realpath(root,NULL);
+    if (!canonical_root) { seterr(error,error_size,"Cannot resolve extraction destination"); return -1; }
+    root=canonical_root;
     struct archive *a = archive_read_new(), *disk = archive_write_disk_new();
     struct archive_entry *entry;
     uint64_t written=0;
@@ -141,5 +147,6 @@ int td_extract(const char **paths, const char *root, const char *password,
 done:
     if (a) archive_read_free(a);
     if (disk) archive_write_free(disk);
+    free(canonical_root);
     return result;
 }

@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$ROOT/TikiDownload.xcodeproj"
 PBX="$PROJECT/project.pbxproj"
-DERIVED="$HOME/Library/Developer/Xcode/DerivedData/TikiDownload-240"
+DERIVED="$HOME/Library/Developer/Xcode/DerivedData/TikiDownload-241"
 OUT="$ROOT/build-output"
 mkdir -p "$OUT"
 

@@ -7,7 +7,7 @@ static int progress_cb(void *ctx, uint64_t bytes, int entries) {
     (void)ctx; (void)bytes; (void)entries; return 1;
 }
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr,"usage: %s output_dir part1 part2 [part... ]\n",argv[0]); return 2; }
+    if (argc < 3) { fprintf(stderr,"usage: %s output_dir part1 part2 [part... ]\n",argv[0]); return 2; }
     const char **paths=(const char **)calloc((size_t)argc-1,sizeof(char *));
     if (!paths) return 3;
     for (int i=2;i<argc;i++) paths[i-2]=argv[i];

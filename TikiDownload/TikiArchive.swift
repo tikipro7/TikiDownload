@@ -283,6 +283,42 @@ final class ArchiveCenter: ObservableObject {
     }
 }
 
+// Native delegate is retained for the entire picker presentation, just as in Uploads.
+@MainActor
+final class ArchiveDocumentPicker: NSObject, ObservableObject, UIDocumentPickerDelegate {
+    private var activePicker: UIDocumentPickerViewController?
+    private var completion: (([URL]) -> Void)?
+    @Published private(set) var status = ""
+
+    func open(_ completion: @escaping ([URL]) -> Void) {
+        if let activePicker, activePicker.presentingViewController != nil { return }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            status = "No active window / No hay ventana activa"; return
+        }
+        var presenter = root
+        while let next = presenter.presentedViewController { presenter = next }
+        self.completion = completion
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
+        picker.allowsMultipleSelection = true
+        picker.delegate = self
+        activePicker = picker
+        status = "Opening Files / Abriendo Archivos"
+        presenter.present(picker, animated: true)
+    }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        activePicker = nil
+        let callback = completion
+        completion = nil
+        status = "Selected / Seleccionados: \(urls.count)"
+        callback?(urls)
+    }
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        activePicker = nil; completion = nil
+        status = "Selection cancelled / Selección cancelada"
+    }
+}
+
 struct ArchiveView: View {
     @EnvironmentObject private var manager:DownloadManager
     @EnvironmentObject private var settings:AppSettings
@@ -290,7 +326,7 @@ struct ArchiveView: View {
     @State private var groups:[ArchiveSet]=[]
     @State private var imported:[URL]=[]
     @State private var scoped:[URL]=[]
-    @State private var picker=false
+    @StateObject private var documentPicker=ArchiveDocumentPicker()
     @State private var password=""
     @State private var selected:ArchiveSet?
     @State private var confirm=false
@@ -327,12 +363,18 @@ struct ArchiveView: View {
                 }.padding(17).modifier(GlassSurface(cornerRadius:26,tint:settings.accent.opacity(0.15)))
                 VStack(alignment:.leading,spacing:11) {
                     HStack {
-                        Button { picker=true } label: {
+                        Button { documentPicker.open { urls in receiveFiles(urls) } } label: {
                             Label(t("Añadir archivos","Add files"),systemImage:"folder.badge.plus").frame(maxWidth:.infinity)
                         }.buttonStyle(.borderedProminent).disabled(center.busy)
                         Button { reload() } label: {
                             Label(t("Analizar","Scan"),systemImage:"arrow.clockwise").frame(maxWidth:.infinity)
                         }.buttonStyle(.bordered)
+                    }
+                    if !documentPicker.status.isEmpty {
+                        Text(documentPicker.status).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !imported.isEmpty {
+                        Text(t("Archivos seleccionados: ","Selected files: ")+String(imported.count)).font(.caption)
                     }
                     SecureField(t("Contraseña opcional","Optional password"),text:$password)
                         .textContentType(.password).padding(12)
@@ -416,17 +458,6 @@ struct ArchiveView: View {
         .onAppear { reload() }
         .onChange(of:center.busy) { busy in if !busy { reload() } }
         .onChange(of:manager.items.filter { $0.state == .completed }.map(\.id)) { _ in reload() }
-        .fileImporter(isPresented:$picker,allowedContentTypes:[.item],allowsMultipleSelection:true) { result in
-            switch result {
-            case .success(let urls):
-                for url in urls where !imported.contains(url) {
-                    if url.startAccessingSecurityScopedResource() { scoped.append(url) }
-                    imported.append(url)
-                }
-                reload()
-            case .failure(let error): pickerError=error.localizedDescription; showError=true
-            }
-        }
         .alert(t("Confirmar partes","Confirm volumes"),isPresented:$confirm) {
             TextField(t("Cantidad total de partes","Total volume count"),text:$countText).keyboardType(.numberPad)
             Button(t("Procesar","Process")) {
@@ -445,6 +476,17 @@ struct ArchiveView: View {
         }
         .alert(t("Aviso","Notice"),isPresented:$showError) { Button("OK",role:.cancel){} } message:{ Text(pickerError) }
         .onDisappear { scoped.forEach { $0.stopAccessingSecurityScopedResource() }; scoped=[]; imported=[] }
+    }
+    private func receiveFiles(_ urls: [URL]) {
+        for url in urls where !imported.contains(url) {
+            if url.startAccessingSecurityScopedResource() { scoped.append(url) }
+            imported.append(url)
+        }
+        reload()
+        if !urls.isEmpty && !groups.contains(where: { group in group.files.contains(where: { urls.contains($0) }) }) {
+            pickerError=t("No se detectaron archivos compatibles o accesibles. Selecciona los ZIP, RAR, 7Z o todas sus partes.", "No supported or accessible archives found. Select ZIP, RAR, 7Z or all their volumes.")
+            showError=true
+        }
     }
     private func reload() { groups=ArchiveCatalog.groups(manager.listDestinationFiles()+imported) }
 }
