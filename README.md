@@ -1,3 +1,12 @@
+<p align="center">
+  <img src="TikiDownload/Assets.xcassets/AppIcon.appiconset/TikiDownload-AppIcon.png" width="128" alt="TikiDownload icon">
+</p>
+
+<p align="center">
+  <a href="https://github.com/tikipro7/TikiDownload/releases/latest"><img src="https://img.shields.io/badge/Download-.ipa-FFD60A?style=for-the-badge" alt="Download .ipa"></a>
+  <a href="https://raw.githubusercontent.com/tikipro7/TikiDownload/main/altsource.json"><img src="https://img.shields.io/badge/Add-AltSource-018084?style=for-the-badge" alt="Add AltSource"></a>
+</p>
+
 # TikiDownload 2.4.0 — Advanced Download Manager & TikiArchive
 
 **TikiDownload** es un gestor avanzado de descargas para iOS, desarrollado en Swift, SwiftUI y tecnologías nativas de Apple. Su objetivo es ofrecer una plataforma integral para descargar, administrar, recuperar, transferir y extraer archivos de gran tamaño directamente desde el iPhone.
