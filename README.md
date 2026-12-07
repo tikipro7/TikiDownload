@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="TikiDownload/Assets.xcassets/AppIcon.appiconset/TikiDownload-AppIcon.png" width="160" alt="TikiDownload icon">
-</p>
-
 <h1 align="center">TikiDownload</h1>
 
 <p align="center">
@@ -11,7 +7,6 @@
 
 <p align="center">
   <a href="https://github.com/tikipro7/TikiDownload/releases/latest"><img src="https://img.shields.io/badge/Download-.ipa-FFD60A?style=for-the-badge&logo=apple&logoColor=black" alt="Download .ipa"></a>
-  <a href="https://raw.githubusercontent.com/tikipro7/TikiDownload/main/altsource.json"><img src="https://img.shields.io/badge/Add-AltSource-018084?style=for-the-badge" alt="Add AltSource"></a>
 </p>
 
 <p align="center">
