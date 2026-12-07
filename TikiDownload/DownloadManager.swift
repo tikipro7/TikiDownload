@@ -2,10 +2,30 @@ import Foundation
 import SwiftUI
 import UserNotifications
 import ActivityKit
+import Darwin
+import os
+
+// Actual filesystem free bytes; do not count purgeable iOS storage as guaranteed.
+enum StorageGuard {
+    static let reserve:Int64 = 512 * 1024 * 1024
+    static func free(_ url:URL) -> Int64? {
+        guard let attrs=try? FileManager.default.attributesOfFileSystem(forPath:url.path),
+              let bytes=attrs[.systemFreeSize] as? NSNumber else { return nil }
+        return max(0,bytes.int64Value)
+    }
+    static func insufficient(_ url:URL, extra:Int64=0) -> Bool {
+        guard let available=free(url) else { return false }
+        return available < reserve || max(0,extra) > available-reserve
+    }
+    static func format(_ bytes:Int64)->String {
+        ByteCountFormatter.string(fromByteCount:max(0,bytes),countStyle:.file)
+    }
+}
 
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var items: [DownloadItem] = []
+    let performance = PerformanceMonitor()
     @Published var urlText = ""
     @Published var lastMessage: String?
 
@@ -16,11 +36,15 @@ final class DownloadManager: NSObject, ObservableObject {
     // Último totalBytesWritten de CADA tarea: evita que el progreso de 4 hilos retroceda.
     private var taskReceivedBytes: [UUID: [Int: Int64]] = [:]
     private struct ProgressSample { var date: Date; var bytes: Int64 }
+    private var speedWindows: [UUID: [ProgressSample]] = [:]
+    private var restoringTasks = true
     private var progressSamples: [UUID: ProgressSample] = [:]
     private var expectedByID: [UUID: Int64] = [:]
     private var segmentCountByID: [UUID: Int] = [:]
     private var segmentRangesByID: [UUID: [Int: (Int64, Int64)]] = [:]
     private var finishedSegments: [UUID: [Int: URL]] = [:]
+    // Cached byte count avoids repeated filesystem stat calls on every progress callback.
+    private var completedSegmentBytesByID: [UUID: Int64] = [:]
     private var pendingSegments: [UUID: Int] = [:]
     private struct RecoveryRecord: Codable { let etag: String; let total: Int64; let count: Int; let url: String }
     private var validators: [UUID: String] = [:]
@@ -39,6 +63,73 @@ final class DownloadManager: NSObject, ObservableObject {
     private var rangeFallbackIDs: Set<UUID> = []
     private var rangeFallbackInProgress: Set<UUID> = []
     private var retryScheduled = Set<UUID>()
+    private var networkRetries: [UUID: Int] = [:]
+    private var rangeConcurrency: [UUID: Int] = [:]
+    private var rangeRetryUntil: [UUID: [Int: Date]] = [:]
+    // Coalesce simultaneous 429 responses into one concurrency reduction, without
+    // blocking healthy ranges or applying a download-wide retry delay.
+    private var rateLimitAdjustmentUntil: [UUID: Date] = [:]
+    private var rangeFailures: [UUID: [Int: Int]] = [:]
+    private var smartHTTP: [UUID: TDHTTPPolicy] = [:]
+    @Published private(set) var targetThreadsByID: [UUID: Int] = [:]
+    private var hostPreferences = UserDefaults.standard.dictionary(forKey: "td.smartHTTP.hosts.v1") as? [String: Int] ?? [:]
+
+    private func hostKey(_ id: UUID) -> String? {
+        guard let url = items.first(where: { $0.id == id })?.sourceURL, let host = url.host?.lowercased() else { return nil }
+        return host + (url.port.map { ":\($0)" } ?? "")
+    }
+
+    private func initializeSmartHTTP(_ id: UUID, maximum: Int) {
+        let preferred = hostKey(id).flatMap { hostPreferences[$0] } ?? maximum
+        let policy = TDHTTPPolicyMake(Int32(maximum), Int32(clamping: preferred), ProcessInfo.processInfo.systemUptime)
+        smartHTTP[id] = policy
+        rangeConcurrency[id] = Int(policy.target)
+        targetThreadsByID[id] = Int(policy.target)
+    }
+
+    private func publishSmartHTTP(_ id: UUID, policy: TDHTTPPolicy) {
+        let target = Int(policy.target)
+        if rangeConcurrency[id] != target {
+            transferLog.notice("Smart HTTP: concurrency target \(target)")
+        }
+        rangeConcurrency[id] = target
+        if targetThreadsByID[id] != target { targetThreadsByID[id] = target }
+    }
+
+    // Called while the app runs, on the existing two-second monitor.
+    // Do not infer performance from the tail of a transfer or from draining tasks.
+    fileprivate func tickSmartHTTP() {
+        guard !restoringTasks else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        for id in Array(smartHTTP.keys) {
+            guard let item = items.first(where: { $0.id == id }), item.state == .downloading,
+                  var policy = smartHTTP[id], let pending = pendingSegments[id], pending > 0 else { continue }
+            let maximum = requestedThreadCount(for: expectedByID[id] ?? 0, downloadID: id)
+            TDHTTPPolicyLimit(&policy, Int32(maximum), now)
+            let active = taskInfo.values.filter { $0.itemID == id }.count
+            TDHTTPPolicyStep(&policy, now, item.receivedBytes, Int32(active), Int32(pending), connectionMode == "auto")
+            if policy.learned > 0 {
+                if let host = hostKey(id), hostPreferences[host] != Int(policy.learned) {
+                    if hostPreferences.count >= 128 && hostPreferences[host] == nil {
+                        if let old = hostPreferences.keys.sorted().first { hostPreferences.removeValue(forKey: old) }
+                    }
+                    hostPreferences[host] = Int(policy.learned)
+                    UserDefaults.standard.set(hostPreferences, forKey: "td.smartHTTP.hosts.v1")
+                }
+                policy.learned = 0
+            }
+            smartHTTP[id] = policy
+            publishSmartHTTP(id, policy: policy)
+            scheduleRanges(id)
+        }
+    }
+
+    private func resetSmartHTTPSample(_ id: UUID) {
+        guard var policy = smartHTTP[id] else { return }
+        TDHTTPPolicyResetSample(&policy)
+        smartHTTP[id] = policy
+    }
+    private let transferLog = Logger(subsystem: "com.tiki.TikiDownload", category: "HTTP")
     @Published private(set) var destinationDisplayName = "Downloads"
     @Published private(set) var cacheBytes: Int64 = 0
     @Published var connectionMode: String = UserDefaults.standard.string(forKey: "td.connectionMode") ?? "auto"
@@ -54,11 +145,16 @@ final class DownloadManager: NSObject, ObservableObject {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         metadataURL = documents.appendingPathComponent("downloads.json")
         super.init()
+        if !UserDefaults.standard.bool(forKey: "td.adaptive16Migration222") {
+            connectionMode = "auto"
+            UserDefaults.standard.set("auto", forKey: "td.connectionMode")
+            UserDefaults.standard.set(true, forKey: "td.adaptive16Migration222")
+        }
         let config = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
         config.isDiscretionary = false
         config.sessionSendsLaunchEvents = true
         config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 8
+        config.httpMaximumConnectionsPerHost = 16
         config.timeoutIntervalForResource = 60 * 60 * 24 * 7
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         loadItems()
@@ -68,6 +164,7 @@ final class DownloadManager: NSObject, ObservableObject {
         recoverAlreadySavedFiles()
         refreshCacheSize()
         restoreRunningTasks()
+        performance.start(manager: self)
     }
 
     /// Crea automáticamente Documents/Downloads al primer inicio.
@@ -188,27 +285,35 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var recoveryReadyIDs: [UUID] = []
 
     private func localParts(_ item: DownloadItem) -> [Int: URL]? {
-        guard let total = item.expectedBytes, total > 0 else { return nil }
+        guard let total = item.expectedBytes, total > 0,
+              let record = recoveryRecord(item.id),
+              record.total == total, record.count > 1, record.count <= 128,
+              record.url == item.sourceURL.absoluteString, !record.etag.isEmpty else { return nil }
+
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
+        let files = (try? fm.contentsOfDirectory(at: downloadsDirectory,
+                                                  includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
         let prefix = ".\(item.id.uuidString).part"
+        let chunk = total / Int64(record.count)
+        guard chunk > 0 else { return nil }
         var parts: [Int: URL] = [:]
+
         for file in files where file.lastPathComponent.hasPrefix(prefix) {
-            guard let n = Int(file.lastPathComponent.dropFirst(prefix.count)), n >= 0, n < 16 else { return nil }
+            guard let n = Int(file.lastPathComponent.dropFirst(prefix.count)),
+                  n >= 0, n < record.count else { continue }
+            let expectedLength = n == record.count - 1 ? total - Int64(n) * chunk : chunk
+            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true,
+                  Int64(values.fileSize ?? -1) == expectedLength else { continue }
+            // Validate the ZIP signature only when segment zero is present. Other
+            // completed ranges are still useful and must not be discarded because
+            // an earlier range has not finished yet.
+            if n == 0 && (isHTMLFile(at: file) || !hasValidZipSignature(at: file, fileName: item.fileName)) {
+                continue
+            }
             parts[n] = file
         }
-        let count = parts.count
-        guard count > 1, count <= 16 else { return nil }
-        if let record = recoveryRecord(item.id) {
-            guard record.total == total, record.count == count, record.url == item.sourceURL.absoluteString else { return nil }
-        }
-        let chunk = total / Int64(count)
-        for n in 0..<count {
-            guard let file = parts[n], let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true,
-                  Int64(values.fileSize ?? -1) == (n == count - 1 ? total - Int64(n) * chunk : chunk) else { return nil }
-        }
-        guard let first = parts[0], !isHTMLFile(at: first), hasValidZipSignature(at: first, fileName: item.fileName) else { return nil }
-        return parts
+        return parts.isEmpty ? nil : parts
     }
 
     func scanRecovery() {
@@ -228,9 +333,12 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         for item in items where item.state == .paused || item.state == .failed {
-            let ready = localParts(item) != nil
+            let parts = localParts(item) ?? [:]
+            let record = recoveryRecord(item.id)
+            let ready = !parts.isEmpty
             if ready { recoveryReadyIDs.append(item.id) }
-            lines.append("\(item.fileName) | \(item.id) | segmentos compatibles: \(ready ? "sí" : "no") | identidad ETag registrada: \(recoveryRecord(item.id) != nil ? "sí" : "no")")
+            let expectedParts = record?.count ?? 0
+            lines.append("\(item.fileName) | \(item.id) | segmentos completos recuperables: \(parts.count)/\(expectedParts) | identidad ETag registrada: \(record != nil ? "sí" : "no")")
         }
         recoveryReport = lines.joined(separator: "\n")
         refreshCacheSize()
@@ -238,15 +346,14 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func recoverFromDisk(_ id: UUID) {
         guard taskInfo.isEmpty, preparing.isEmpty, activeCount == 0,
-              !items.contains(where: { $0.state == .verifying }),
-              let item = items.first(where: { $0.id == id }), let total = item.expectedBytes,
-              let parts = localParts(item) else { lastMessage = "No hay segmentos compatibles o existen tareas activas."; return }
-        expectedByID[id] = total
-        segmentCountByID[id] = parts.count
-        finishedSegments[id] = parts
-        pendingSegments[id] = 0
-        activeThreadsByID[id] = 0
-        finishIfReady(id)
+              !items.contains(where: { $0.state == .verifying }) else {
+            lastMessage = "Espera a que terminen o se pausen las otras tareas antes de recuperar."
+            return
+        }
+        guard recoverCompleteSegments(id) else {
+            lastMessage = "No hay segmentos completos verificables. Se conservan los archivos existentes."
+            return
+        }
         scanRecovery()
     }
 
@@ -293,34 +400,47 @@ final class DownloadManager: NSObject, ObservableObject {
         case "2": return "2 hilos"
         case "4": return "4 hilos"
         case "8": return "8 hilos"
+        case "16": return "16 hilos"
         default: return "Automático"
         }
     }
 
     func setConnectionMode(_ mode: String) {
-        let allowed = ["auto", "1", "2", "4", "8"]
+        let allowed = ["auto", "1", "2", "4", "8", "16"]
         connectionMode = allowed.contains(mode) ? mode : "auto"
         UserDefaults.standard.set(connectionMode, forKey: "td.connectionMode")
     }
 
+    @Published private(set) var perDownloadModes: [String: String] = UserDefaults.standard.dictionary(forKey: "td.perDownloadModes") as? [String: String] ?? [:]
+
+    func downloadConnectionMode(_ id: UUID) -> String {
+        perDownloadModes[id.uuidString] ?? "default"
+    }
+
+    func setDownloadConnectionMode(_ id: UUID, _ mode: String) {
+        guard ["default", "auto", "1", "2", "4", "8", "16"].contains(mode) else { return }
+        perDownloadModes[id.uuidString] = mode == "default" ? nil : mode
+        UserDefaults.standard.set(perDownloadModes, forKey: "td.perDownloadModes")
+    }
+
     private func requestedThreadCount(for totalBytes: Int64, downloadID: UUID? = nil) -> Int {
         let configured: Int
-        switch connectionMode {
+        let mode = connectionMode
+        switch mode {
         case "1": configured = 1
         case "2": configured = 2
         case "4": configured = 4
         case "8": configured = 8
+        case "16": configured = 16
         default:
-            // Auto mode favors stable throughput over opening too many CDN connections.
-            if totalBytes >= 16_777_216 { configured = 4 } else { configured = 1 }
+            configured = 16
         }
 
         // A 429 means this origin is rate-limiting parallel requests.
         // Back off progressively, then allow the normal policy again after a clean completion.
         let retries = downloadID.flatMap { rateLimitRetries[$0] } ?? 0
-        if retries >= 2 { return 1 }
-        if retries == 1 { return min(configured, 2) }
-        return min(configured, 4)
+        let ceiling = [16, 8, 4, 2, 1][min(4, max(0, retries))]
+        return min(configured, ceiling, Int(clamping: max(1, totalBytes / 4_194_304)))
     }
 
     var activeCount: Int { items.filter { $0.state == .downloading }.count }
@@ -576,22 +696,24 @@ final class DownloadManager: NSObject, ObservableObject {
     private func retryAfterSeconds(_ response: URLResponse?) -> TimeInterval? {
         guard let http = response as? HTTPURLResponse,
               let value = http.value(forHTTPHeaderField: "Retry-After") else { return nil }
-        if let seconds = Double(value) { return min(max(seconds, 1), 300) }
+        if let seconds = Double(value), seconds.isFinite { return max(seconds, 1) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
-        if let date = formatter.date(from: value) { return min(max(date.timeIntervalSinceNow, 1), 300) }
+        if let date = formatter.date(from: value) { return max(date.timeIntervalSinceNow, 1) }
         return nil
     }
 
-    private func handleRateLimit(_ id: UUID, response: URLResponse?) {
+    private func handleRateLimit(_ id: UUID, response: URLResponse?, networkError: Bool = false) {
         guard !retryScheduled.contains(id) else { return }
-        let attempt = (rateLimitRetries[id] ?? 0) + 1
-        rateLimitRetries[id] = attempt
-        guard attempt <= 4 else {
-            fail(id, reason: "El servidor sigue respondiendo HTTP 429 (demasiadas solicitudes) después de 4 reintentos. Espera un poco o usa una sola descarga desde el sitio.")
-            return
+        let attempt: Int
+        if networkError {
+            attempt = min(20, (networkRetries[id] ?? 0) + 1)
+            networkRetries[id] = attempt
+        } else {
+            attempt = min(20, (rateLimitRetries[id] ?? 0) + 1)
+            rateLimitRetries[id] = attempt
         }
         retryScheduled.insert(id)
         let taskIDs = taskInfo.filter { $0.value.itemID == id }.map(\.key)
@@ -607,39 +729,52 @@ final class DownloadManager: NSObject, ObservableObject {
         pendingSegments[id] = nil
         taskReceivedBytes[id] = [:]
         progressSamples[id] = nil
+        speedWindows[id] = nil
         if let index = items.firstIndex(where: { $0.id == id }) {
             // Una transferencia monohilo nueva comienza desde cero; no se falsea el progreso.
             // Los segmentos paralelos completados se conservan en disco durante la espera.
-            items[index].receivedBytes = 0
-            items[index].progress = 0
+            if recoveryRecord(id) == nil {
+                items[index].receivedBytes = 0
+                items[index].progress = 0
+            }
             items[index].speedBytesPerSecond = 0
             items[index].estimatedSecondsRemaining = nil
             items[index].state = .queued
-            let nextThreads = attempt >= 2 ? 1 : 2
-            items[index].errorMessage = "Servidor ocupado (HTTP 429). Reintentando con hasta \\(nextThreads) conexiones…"
+            let nextThreads = requestedThreadCount(for: max(items[index].expectedBytes ?? 0, 0), downloadID: id)
+            items[index].errorMessage = "\(networkError ? "Conexión interrumpida" : "Servidor ocupado (HTTP 429)"). Reintentando con hasta \(nextThreads) conexiones…"
             if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: "Servidor ocupado · reintentando") }
         }
+        if !networkError && attempt >= 5 {
+            retryScheduled.remove(id)
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                items[index].state = .failed
+                items[index].errorMessage = "HTTP 429 incluso con un hilo. El servidor limita las solicitudes. Reanuda cuando esté disponible."
+            }
+            saveItems()
+            return
+        }
         saveItems()
-        let exponential = min(pow(2.0, Double(attempt)), 60.0)
+        let exponential: TimeInterval = networkError ? 2 : 0
         let serverDelay = retryAfterSeconds(response) ?? 0
         let delay = max(serverDelay, exponential)
-        let waitSeconds = max(1, Int(ceil(delay)))
-        postRetryNotification(for: id, seconds: waitSeconds)
+        let waitSeconds = max(0, Int(ceil(min(delay, Double(Int32.max)))))
+        let retryLabel = networkError ? "Conexión interrumpida" : "Servidor ocupado (HTTP 429)"
+        // No repeated retry notifications.
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             for remaining in stride(from: waitSeconds, through: 1, by: -1) {
-                guard self.items.contains(where: { $0.id == id }) else {
+                guard self.items.contains(where: { $0.id == id && $0.state == .queued }) else {
                     self.retryScheduled.remove(id)
                     return
                 }
                 if let index = self.items.firstIndex(where: { $0.id == id }) {
-                    self.items[index].errorMessage = "Servidor ocupado (HTTP 429). Reintentando en \\(remaining) s…"
+                    self.items[index].errorMessage = "\(retryLabel). Reintentando en \(remaining) s…"
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             self.retryScheduled.remove(id)
-            guard self.items.contains(where: { $0.id == id }) else { return }
+            guard self.items.contains(where: { $0.id == id && $0.state == .queued }) else { return }
             if let index = self.items.firstIndex(where: { $0.id == id }) {
                 self.items[index].errorMessage = "Reevaluando conexiones disponibles…"
             }
@@ -707,9 +842,18 @@ final class DownloadManager: NSObject, ObservableObject {
 
                 // Automático escala según el tamaño; el servidor sigue teniendo la última palabra.
                 if acceptsRanges, length > 3 {
-                    let threads = self.requestedThreadCount(for: length, downloadID: id)
+                    let desired = self.requestedThreadCount(for: length, downloadID: id)
+                    var threads = Int(TDHTTPPartitionCount(length, Int32(desired), self.connectionMode == "auto"))
+                    // Preserve the existing partition layout when verified parts can be reused.
+                    if let record = self.recoveryRecord(id),
+                       record.count > 1, record.count <= 128,
+                       record.total == length, record.etag == self.validators[id],
+                       let item = self.items.first(where: { $0.id == id }),
+                       record.url == item.sourceURL.absoluteString {
+                        threads = record.count
+                    }
                     self.activeThreadsByID[id] = threads
-                    if threads > 1 { self.startRanged(id, total: length, count: threads) } else { self.startSingle(id) }
+                    if threads > 1 { self.startRanged(id, total: length, count: threads, concurrency: self.requestedThreadCount(for: length, downloadID: id)) } else { self.startSingle(id) }
                 } else {
                     self.activeThreadsByID[id] = 1
                     self.startSingle(id)
@@ -733,6 +877,7 @@ final class DownloadManager: NSObject, ObservableObject {
         taskIDs.forEach { taskInfo[$0] = nil }
         cleanSegments(id)
         finishedSegments[id] = nil
+        completedSegmentBytesByID[id] = nil
         pendingSegments[id] = nil
         segmentRangesByID[id] = nil
         expectedByID[id] = nil
@@ -740,6 +885,7 @@ final class DownloadManager: NSObject, ObservableObject {
         activeThreadsByID[id] = 1
         taskReceivedBytes[id] = [:]
         progressSamples[id] = nil
+        speedWindows[id] = nil
 
         if let index = items.firstIndex(where: { $0.id == id }) {
             items[index].receivedBytes = 0
@@ -754,7 +900,7 @@ final class DownloadManager: NSObject, ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard self.items.contains(where: { $0.id == id }) else {
+            guard self.items.contains(where: { $0.id == id && $0.state == .queued }) else {
                 self.rangeFallbackInProgress.remove(id)
                 return
             }
@@ -765,11 +911,18 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func startSingle(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else {
+            items[index].state = .paused
+            items[index].errorMessage = "Espacio bajo: libera espacio y reanuda. / Low storage: free space and resume."
+            saveItems()
+            return
+        }
         let item = items[index]
         var request = URLRequest(url: item.sourceURL)
         for (field, value) in requestHeadersByID[id] ?? [:] { request.setValue(value, forHTTPHeaderField: field) }
         request.timeoutInterval = 60 * 60
         let task = session.downloadTask(with: request)
+        task.taskDescription = "\(id.uuidString):0:1"
         taskInfo[task.taskIdentifier] = TaskInfo(itemID: id, segment: 0)
         segmentCountByID[id] = 1
         activeThreadsByID[id] = 1
@@ -779,12 +932,19 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].estimatedSecondsRemaining = nil
         taskReceivedBytes[id] = [:]
         progressSamples[id] = nil
+        speedWindows[id] = nil
         saveItems()
         task.resume()
     }
 
-    private func startRanged(_ id: UUID, total: Int64, count: Int) {
+    private func startRanged(_ id: UUID, total: Int64, count: Int, concurrency: Int? = nil) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else {
+            items[index].state = .paused
+            items[index].errorMessage = "Espacio bajo: libera espacio y reanuda. / Low storage: free space and resume."
+            saveItems()
+            return
+        }
         let previous = recoveryRecord(id)
         let tag = validators[id]
         let reusable = tag != nil && previous?.etag == tag && previous?.total == total && previous?.count == count && previous?.url == items[index].sourceURL.absoluteString
@@ -796,6 +956,7 @@ final class DownloadManager: NSObject, ObservableObject {
         segmentCountByID[id] = count
         activeThreadsByID[id] = count
         finishedSegments[id] = [:]
+        completedSegmentBytesByID[id] = 0
         pendingSegments[id] = count
         var ranges: [Int: (Int64, Int64)] = [:]
         let chunk = total / Int64(count)
@@ -812,6 +973,7 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].estimatedSecondsRemaining = nil
         taskReceivedBytes[id] = [:]
         progressSamples[id] = nil
+        speedWindows[id] = nil
         saveItems()
 
         for segment in 0..<count {
@@ -819,62 +981,210 @@ final class DownloadManager: NSObject, ObservableObject {
             let part = segmentURL(id, segment)
             if reusable, let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber, size.int64Value == end - start + 1 {
                 finishedSegments[id, default: [:]][segment] = part
+                completedSegmentBytesByID[id, default: 0] += Int64(size.int64Value)
                 pendingSegments[id, default: count] -= 1
                 continue
             }
-            var request = URLRequest(url: items[index].sourceURL)
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            for (field, value) in requestHeadersByID[id] ?? [:] { request.setValue(value, forHTTPHeaderField: field) }
-            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-            if let tag { request.setValue(tag, forHTTPHeaderField: "If-Range") }
-            request.timeoutInterval = 60 * 60
-            let task = session.downloadTask(with: request)
-            taskInfo[task.taskIdentifier] = TaskInfo(itemID: id, segment: segment)
-            task.resume()
         }
-        activeThreadsByID[id] = pendingSegments[id] ?? count
+        rangeFailures[id] = nil
+        let maximum = max(1, concurrency ?? count)
+        if reusable, var policy = smartHTTP[id] {
+            TDHTTPPolicyLimit(&policy, Int32(maximum), ProcessInfo.processInfo.systemUptime)
+            TDHTTPPolicyResetSample(&policy)
+            smartHTTP[id] = policy
+            publishSmartHTTP(id, policy: policy)
+        } else {
+            initializeSmartHTTP(id, maximum: maximum)
+        }
+        scheduleRanges(id)
         updateAggregateProgress(for: id)
         finishIfReady(id)
     }
 
-    // Only reuse locally validated complete parts with a persisted identity record.
+    private func scheduleRanges(_ id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.state == .downloading }),
+              let ranges = segmentRangesByID[id] else { return }
+        let active = Set(taskInfo.values.filter { $0.itemID == id }.map(\.segment))
+        var slots = max(0, (rangeConcurrency[id] ?? ranges.count) - active.count)
+        let now = Date()
+        for segment in ranges.keys.sorted() where slots > 0 {
+            if let until = rangeRetryUntil[id]?[segment], until > now { continue }
+            guard !active.contains(segment), finishedSegments[id]?[segment] == nil, let (start, end) = ranges[segment] else { continue }
+            var request = URLRequest(url: items[index].sourceURL)
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            for (field, value) in requestHeadersByID[id] ?? [:] { request.setValue(value, forHTTPHeaderField: field) }
+            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            if let tag = validators[id] { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+            request.timeoutInterval = 60 * 60
+            let task = session.downloadTask(with: request)
+            task.taskDescription = "\(id.uuidString):\(segment):\(ranges.count)"
+            taskInfo[task.taskIdentifier] = TaskInfo(itemID: id, segment: segment)
+            slots -= 1
+            task.resume()
+        }
+        let count = taskInfo.values.filter { $0.itemID == id }.count
+        if activeThreadsByID[id] != count { activeThreadsByID[id] = count }
+    }
+
+    // Retry only the failed range. Existing healthy tasks are allowed to finish.
+    private func retryRange(_ info: TaskInfo, taskID: Int, response: URLResponse?) {
+        let id = info.itemID
+        taskInfo[taskID] = nil
+        taskReceivedBytes[id]?[taskID] = nil
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let failures = (rangeFailures[id]?[info.segment] ?? 0) + 1
+        rangeFailures[id, default: [:]][info.segment] = failures
+        let fallbackDelay: TimeInterval = status == 429
+            ? min(30, pow(2, Double(min(max(0, failures - 1), 5))))
+            : min(20, pow(2, Double(min(max(0, failures - 1), 4))))
+        let delay = retryAfterSeconds(response) ?? fallbackDelay
+        if var policy = smartHTTP[id] {
+            let now = Date()
+            let canAdjustFor429 = (rateLimitAdjustmentUntil[id] ?? .distantPast) <= now
+            if status == 429 && canAdjustFor429 {
+                rateLimitAdjustmentUntil[id] = now.addingTimeInterval(2)
+                TDHTTPPolicyRateLimit(&policy, ProcessInfo.processInfo.systemUptime, delay)
+            } else {
+                TDHTTPPolicyResetSample(&policy)
+                if status == 429 {
+                    policy.nextProbe = max(policy.nextProbe, ProcessInfo.processInfo.systemUptime + delay + 30)
+                }
+            }
+            smartHTTP[id] = policy
+            publishSmartHTTP(id, policy: policy)
+        }
+        transferLog.notice("Range \(info.segment) retry \(failures), HTTP \(status), ceiling \(self.rangeConcurrency[id] ?? 1)")
+        // A 429 is a temporary server refusal, not proof that the file is invalid.
+        // Keep retrying this range with bounded backoff while healthy ranges continue.
+        // Other transient failures still stop after repeated attempts, but preserve
+        // all complete .part files and the recovery manifest for a later resume.
+        if failures >= 10 && status != 429 {
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                items[index].state = .paused
+                items[index].errorMessage = "Segmento \(info.segment + 1): varios fallos de red (HTTP \(status)). Se conservaron los segmentos completos; puedes reanudar."
+            }
+            let remainingIDs = taskInfo.filter { $0.value.itemID == id }.map(\.key)
+            session.getAllTasks { tasks in
+                tasks.filter { remainingIDs.contains($0.taskIdentifier) }.forEach { $0.suspend() }
+            }
+            activeThreadsByID[id] = 0
+            saveItems()
+            return
+        }
+        let until = Date().addingTimeInterval(delay)
+        let previous = rangeRetryUntil[id]?[info.segment] ?? .distantPast
+        rangeRetryUntil[id, default: [:]][info.segment] = max(previous, until)
+        activeThreadsByID[id] = taskInfo.values.filter { $0.itemID == id }.count
+        updateAggregateProgress(for: id)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(min(max(delay, 0), Double(Int32.max)) * 1_000_000_000))
+            guard let self else { return }
+            if var retryMap = self.rangeRetryUntil[id] {
+                retryMap[info.segment] = nil
+                self.rangeRetryUntil[id] = retryMap.isEmpty ? nil : retryMap
+            }
+            // Other ranges continue while this one waits; refill only this failed slot after cooldown.
+            self.scheduleRanges(id)
+        }
+    }
+
+    // Rebuild the fixed range layout from the persisted validator and reuse every
+    // complete segment independently. Missing ranges are downloaded again; complete
+    // ranges are never thrown away merely because another range failed.
     private func recoverCompleteSegments(_ id: UUID) -> Bool {
         guard !assembling.contains(id), let item = items.first(where: { $0.id == id }),
-              let record = recoveryRecord(id), record.count > 1, record.count <= 16,
+              let record = recoveryRecord(id), record.count > 1, record.count <= 128,
               record.total > 0, record.total == item.expectedBytes,
-              record.url == item.sourceURL.absoluteString else { return false }
-        var parts: [Int: URL] = [:]
+              record.url == item.sourceURL.absoluteString, !record.etag.isEmpty,
+              let parts = localParts(item), !parts.isEmpty else { return false }
+
         let chunk = record.total / Int64(record.count)
+        guard chunk > 0 else { return false }
+        var ranges: [Int: (Int64, Int64)] = [:]
         for n in 0..<record.count {
-            let part = segmentURL(id, n)
-            let length = n == record.count - 1 ? record.total - Int64(n) * chunk : chunk
-            guard let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber,
-                  size.int64Value == length else { return false }
-            parts[n] = part
+            let start = Int64(n) * chunk
+            let end = n == record.count - 1 ? record.total - 1 : start + chunk - 1
+            ranges[n] = (start, end)
         }
+
+        validators[id] = record.etag
         expectedByID[id] = record.total
         segmentCountByID[id] = record.count
+        segmentRangesByID[id] = ranges
         finishedSegments[id] = parts
-        pendingSegments[id] = 0
+        completedSegmentBytesByID[id] = parts.values.reduce(Int64(0)) { total, url in
+            total + (((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0)
+        }
+        pendingSegments[id] = max(0, record.count - parts.count)
+        taskReceivedBytes[id] = [:]
+        progressSamples[id] = nil
+        speedWindows[id] = nil
+        rangeFailures[id] = nil
+        rangeRetryUntil[id] = nil
+
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        items[index].state = .downloading
+        items[index].expectedBytes = record.total
+        items[index].errorMessage = parts.count == record.count
+            ? "Segmentos verificados; preparando ensamblado."
+            : "Recuperados \(parts.count) de \(record.count) segmentos; continuando los pendientes."
+
+        let maximum = requestedThreadCount(for: record.total, downloadID: id)
+        initializeSmartHTTP(id, maximum: maximum)
         activeThreadsByID[id] = 0
+        saveItems()
+        if pendingSegments[id, default: 0] > 0 {
+            scheduleRanges(id)
+            updateAggregateProgress(for: id)
+        }
         finishIfReady(id)
         return true
     }
 
+    private var lastStorageCheck=Date.distantPast
+    private var lastProgressPublish: [UUID: TimeInterval] = [:]
+    private var lastMetadataSaveUptime: TimeInterval = 0
+    private var localStorageURL:URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0] }
+    func checkStorage() {
+        guard Date().timeIntervalSince(lastStorageCheck)>=2 else { return }
+        lastStorageCheck=Date()
+        guard StorageGuard.insufficient(localStorageURL) || StorageGuard.insufficient(downloadsDirectory) else { return }
+        for id in items.filter({ $0.state == .downloading && !pauseTransition.contains($0.id) }).map(\.id) {
+            pause(id)
+            if let i=items.firstIndex(where:{$0.id==id}),items[i].state == .paused {
+                items[i].errorMessage="Espacio bajo: descarga pausada. Libera espacio y reanuda. / Low storage: paused."
+            }
+        }
+        saveItems()
+    }
+    func assemblyExtra(_ item:DownloadItem)->Int64 {
+        guard (segmentCountByID[item.id] ?? recoveryRecord(item.id)?.count ?? 1)>1 else { return 0 }
+        let total = max(0,item.expectedBytes ?? 0)
+        let count = Int64(max(1, segmentCountByID[item.id] ?? recoveryRecord(item.id)?.count ?? 1))
+        return total / count + total % count
+    }
     func begin(_ id: UUID) { prepareDownload(id) }
     func resume(_ id: UUID) {
+        guard !restoringTasks else { lastMessage = "Restaurando conexiones de iOS. Intenta en unos segundos."; return }
+        guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else { lastMessage="Libera espacio antes de reanudar. / Free storage before resuming."; return }
         guard !assembling.contains(id) else { return }
         guard let index = items.firstIndex(where: { $0.id == id }), !pauseTransition.contains(id) else { return }
+        guard !retryScheduled.contains(id) else { lastMessage = "Espera el tiempo de reintento del servidor."; return }
         let ids = Set(taskInfo.filter { $0.value.itemID == id }.map(\.key))
         if ids.isEmpty {
             if recoverCompleteSegments(id) { return }
-            if items[index].receivedBytes > 0 {
+            if FileManager.default.fileExists(atPath: progressiveURL(id).path) {
+                lastMessage = "Ensamblado recuperable incompleto: se conservan los archivos."
+                return
+            }
+            if items[index].receivedBytes > 0 && recoveryRecord(id) == nil {
                 items[index].errorMessage = "No hay tareas recuperables. Se conserva el progreso registrado; elimina la descarga solo si deseas reiniciar."
                 lastMessage = items[index].errorMessage
                 saveItems()
                 return
             }
             items[index].state = .queued
+            rateLimitRetries[id] = nil
             prepareDownload(id)
             return
         }
@@ -894,8 +1204,11 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.items[i].state = .downloading
                 self.items[i].errorMessage = nil
                 self.progressSamples[id] = nil
+                self.speedWindows[id] = nil
                 self.activeThreadsByID[id] = matching.count
+                self.resetSmartHTTPSample(id)
                 for task in matching where task.state == .suspended { task.resume() }
+                self.scheduleRanges(id)
                 self.saveItems()
                 if #available(iOS 16.2, *) { self.updateLiveActivity(for: id, status: "Descargando") }
             }
@@ -907,9 +1220,11 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let i = items.firstIndex(where: { $0.id == id }), !pauseTransition.contains(id), items[i].state != .paused else { return }
         let ids = Set(taskInfo.filter { $0.value.itemID == id }.map(\.key))
         items[i].state = .paused
+        resetSmartHTTPSample(id)
         items[i].speedBytesPerSecond = 0
         items[i].estimatedSecondsRemaining = nil
         progressSamples[id] = nil
+        speedWindows[id] = nil
         saveItems()
         if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: "En pausa") }
         guard !ids.isEmpty else { return }
@@ -938,6 +1253,8 @@ final class DownloadManager: NSObject, ObservableObject {
         cleanSegments(id)
         clearProgressTracking(for: id)
         activeThreadsByID[id] = nil
+        perDownloadModes[id.uuidString] = nil
+        UserDefaults.standard.set(perDownloadModes, forKey: "td.perDownloadModes")
         items.removeAll { $0.id == id }
         saveItems()
     }
@@ -975,11 +1292,23 @@ final class DownloadManager: NSObject, ObservableObject {
         downloadsDirectory.appendingPathComponent(".\(id.uuidString).part\(segment)")
     }
 
+    private func progressiveURL(_ id: UUID) -> URL {
+        downloadsDirectory.appendingPathComponent(".\(id.uuidString).progressive")
+    }
+
     private func cleanSegments(_ id: UUID) {
+        rangeRetryUntil[id] = nil
+        rateLimitAdjustmentUntil[id] = nil
+        rangeFailures[id] = nil
+        smartHTTP[id] = nil
+        rangeConcurrency[id] = nil
+        targetThreadsByID[id] = nil
         let count = max(segmentCountByID[id] ?? 4, recoveryRecord(id)?.count ?? 4)
         try? FileManager.default.removeItem(at: recoveryURL(id))
-        for n in 0..<max(count, 8) { try? FileManager.default.removeItem(at: segmentURL(id, n)) }
+        try? FileManager.default.removeItem(at: progressiveURL(id))
+        for n in 0..<max(count, 16) { try? FileManager.default.removeItem(at: segmentURL(id, n)) }
         finishedSegments[id] = nil
+        completedSegmentBytesByID[id] = nil
         pendingSegments[id] = nil
         segmentRangesByID[id] = nil
         refreshCacheSize()
@@ -991,58 +1320,62 @@ final class DownloadManager: NSObject, ObservableObject {
 
         if let taskID, let taskBytes {
             taskReceivedBytes[id, default: [:]][taskID] = max(0, taskBytes)
+            if let taskExpected, taskExpected > 0, expectedByID[id] == nil { expectedByID[id] = taskExpected }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = lastProgressPublish[id], now - last < 1.0 { return }
+            lastProgressPublish[id] = now
         }
 
-        let completedSegmentBytes = finishedSegments[id]?.values.reduce(Int64(0)) { sum, url in
-            let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
-            return sum + size
-        } ?? 0
+        let completedSegmentBytes = completedSegmentBytesByID[id] ?? 0
         let activeTaskBytes = taskReceivedBytes[id]?.values.reduce(Int64(0), +) ?? 0
         let aggregate = max(0, completedSegmentBytes + activeTaskBytes)
 
         if let taskExpected, taskExpected > 0, expectedByID[id] == nil {
             expectedByID[id] = taskExpected
         }
-        let expected = expectedByID[id] ?? items[index].expectedBytes
-        let monotonicBytes = max(items[index].receivedBytes, aggregate)
-        items[index].receivedBytes = expected.map { min($0, monotonicBytes) } ?? monotonicBytes
+        var updated = items[index]
+        let expected = expectedByID[id] ?? updated.expectedBytes
+        let monotonicBytes = aggregate
+        updated.receivedBytes = expected.map { min($0, monotonicBytes) } ?? monotonicBytes
 
         if let expected, expected > 0 {
-            items[index].expectedBytes = expected
-            items[index].progress = min(0.999, Double(items[index].receivedBytes) / Double(expected))
+            updated.expectedBytes = expected
+            updated.progress = min(0.999, Double(updated.receivedBytes) / Double(expected))
         }
 
         let now = Date()
-        if let previous = progressSamples[id] {
-            let elapsed = now.timeIntervalSince(previous.date)
-            let delta = max(0, aggregate - previous.bytes)
-            if elapsed >= 0.4 {
-                let instantaneous = Double(delta) / elapsed
-                let old = items[index].speedBytesPerSecond ?? instantaneous
-                // Suavizado para evitar que la velocidad salte en cada callback.
-                items[index].speedBytesPerSecond = old * 0.65 + instantaneous * 0.35
-                progressSamples[id] = ProgressSample(date: now, bytes: aggregate)
-            }
-        } else {
-            progressSamples[id] = ProgressSample(date: now, bytes: aggregate)
+        var window = speedWindows[id] ?? []
+        if let last = window.last, aggregate < last.bytes || now.timeIntervalSince(last.date) > 10 { window = [] }
+        window.append(ProgressSample(date: now, bytes: aggregate))
+        window = window.filter { now.timeIntervalSince($0.date) <= 10 }
+        speedWindows[id] = window
+        if let first = window.first, now.timeIntervalSince(first.date) >= 0.4 {
+            updated.speedBytesPerSecond = Double(max(0, aggregate-first.bytes))/now.timeIntervalSince(first.date)
         }
 
-        if let expected, expected > items[index].receivedBytes,
-           let speed = items[index].speedBytesPerSecond, speed > 1 {
-            items[index].estimatedSecondsRemaining = Int(ceil(Double(expected - items[index].receivedBytes) / speed))
+        if let expected, expected > updated.receivedBytes,
+           let speed = updated.speedBytesPerSecond, speed > 1 {
+            updated.estimatedSecondsRemaining = Int(ceil(Double(expected - updated.receivedBytes) / speed))
         } else if expected == nil {
-            items[index].estimatedSecondsRemaining = nil
+            updated.estimatedSecondsRemaining = nil
         }
-        if items[index].state == .paused {
-            items[index].speedBytesPerSecond = 0
-            items[index].estimatedSecondsRemaining = nil
+        if updated.state == .paused {
+            updated.speedBytesPerSecond = 0
+            updated.estimatedSecondsRemaining = nil
+            items[index] = updated
             saveItems()
-        } else { updateProgressNotification(for: id) }
+        } else {
+            items[index] = updated
+            updateProgressNotification(for: id)
+            persistProgressIfNeeded()
+        }
     }
 
     private func clearProgressTracking(for id: UUID) {
+        lastProgressPublish[id] = nil
         taskReceivedBytes[id] = nil
         progressSamples[id] = nil
+        speedWindows[id] = nil
         if let index = items.firstIndex(where: { $0.id == id }) {
             items[index].speedBytesPerSecond = nil
             items[index].estimatedSecondsRemaining = nil
@@ -1053,17 +1386,51 @@ final class DownloadManager: NSObject, ObservableObject {
         session.getAllTasks { [weak self] tasks in
             Task { @MainActor in
                 guard let self else { return }
+                defer { self.restoringTasks = false }
                 for task in tasks {
-                    guard let url = task.originalRequest?.url,
-                          let item = self.items.first(where: { $0.sourceURL == url && $0.state == .downloading }) else { continue }
-                    self.taskInfo[task.taskIdentifier] = TaskInfo(itemID: item.id, segment: 0)
-                }
-                // Only auto-recover when the system has no outstanding transfers.
-                if tasks.isEmpty {
-                    let paused = self.items.filter { $0.state == .paused }
-                    for item in paused {
-                        if self.recoveryRecord(item.id) != nil { _ = self.recoverCompleteSegments(item.id) }
+                    guard let request = task.originalRequest, let url = request.url else { continue }
+                    let fields = (task.taskDescription ?? "").split(separator: ":")
+                    let candidates = self.items.filter { $0.sourceURL == url && [.paused, .downloading, .queued].contains($0.state) }
+                    let item = fields.count == 3 ? self.items.first(where: { $0.id.uuidString == String(fields[0]) }) : (candidates.count == 1 ? candidates.first : nil)
+                    guard let item, [.paused, .downloading, .queued].contains(item.state) else { continue }
+                    let id = item.id
+                    var segment = 0
+                    if let header = request.value(forHTTPHeaderField: "Range") {
+                        guard let record = self.recoveryRecord(id), record.count > 1, record.count <= 128, record.total > 0, record.url == url.absoluteString else { continue }
+                        let chunk = record.total / Int64(record.count)
+                        guard chunk > 0 else { continue }
+                        var ranges: [Int: (Int64, Int64)] = [:]
+                        for n in 0..<record.count { ranges[n] = (Int64(n)*chunk, n == record.count-1 ? record.total-1 : Int64(n+1)*chunk-1) }
+                        guard let match = ranges.first(where: { header == "bytes=\($0.value.0)-\($0.value.1)" }), request.value(forHTTPHeaderField: "If-Range") == record.etag else { continue }
+                        segment = match.key
+                        self.segmentRangesByID[id] = ranges
+                        self.segmentCountByID[id] = record.count
+                        self.expectedByID[id] = record.total
+                        self.validators[id] = record.etag
+                        if self.smartHTTP[id] == nil {
+                            self.initializeSmartHTTP(id, maximum: self.requestedThreadCount(for: record.total, downloadID: id))
+                        }
+                        var parts: [Int: URL] = [:]
+                        for (n, range) in ranges {
+                            let part = self.segmentURL(id, n)
+                            if let size = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber, size.int64Value == range.1-range.0+1 { parts[n] = part }
+                        }
+                        self.finishedSegments[id] = parts
+                        self.completedSegmentBytesByID[id] = parts.values.reduce(Int64(0)) { total, url in
+                            total + (((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0)
+                        }
+                        self.pendingSegments[id] = record.count-parts.count
+                    } else {
+                        self.segmentCountByID[id] = 1
+                        self.expectedByID[id] = item.expectedBytes
                     }
+                    self.requestHeadersByID[id] = request.allHTTPHeaderFields?.filter { !["range", "if-range"].contains($0.key.lowercased()) }
+                    self.taskInfo[task.taskIdentifier] = TaskInfo(itemID: id, segment: segment)
+                    self.taskReceivedBytes[id, default: [:]][task.taskIdentifier] = max(0, task.countOfBytesReceived)
+                    if item.state == .paused && task.state == .running { task.suspend() }
+                }
+                for item in self.items where item.state == .paused && !self.taskInfo.values.contains(where: { $0.itemID == item.id }) {
+                    _ = self.recoverCompleteSegments(item.id)
                 }
             }
         }
@@ -1078,9 +1445,16 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private func persistProgressIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMetadataSaveUptime >= 5 else { return }
+        saveItems()
+    }
+
     private func saveItems() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: metadataURL, options: .atomic)
+        lastMetadataSaveUptime = ProcessInfo.processInfo.systemUptime
     }
 
     private func fail(_ id: UUID, reason: String) {
@@ -1089,6 +1463,8 @@ final class DownloadManager: NSObject, ObservableObject {
         ids.forEach { taskInfo[$0] = nil }
         session.getAllTasks { tasks in tasks.filter { ids.contains($0.taskIdentifier) }.forEach { $0.cancel() } }
         activeThreadsByID[id] = 0
+        smartHTTP[id] = nil
+        targetThreadsByID[id] = nil
         clearProgressTracking(for: id)
         items[index].state = .failed
         items[index].errorMessage = reason
@@ -1149,13 +1525,15 @@ final class DownloadManager: NSObject, ObservableObject {
         let finalName = uniqueFileName(items[itemIndex].fileName)
         reservedNames.insert(finalName)
         let destination = downloadsDirectory.appendingPathComponent(finalName)
-        let assemblyURL = downloadsDirectory.appendingPathComponent(".\(id.uuidString).assembling")
+        let assemblyURL = progressiveURL(id)
+        performance.sample(manager: self)
         items[itemIndex].state = .verifying
         items[itemIndex].localFileName = finalName
         items[itemIndex].progress = 0
         items[itemIndex].speedBytesPerSecond = nil
         items[itemIndex].estimatedSecondsRemaining = nil
         saveItems()
+        performance.sample(manager: self)
         updateProgressNotification(for: id, force: true)
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1163,33 +1541,56 @@ final class DownloadManager: NSObject, ObservableObject {
             do {
                 let actual = try await Task.detached(priority: .utility) {
                     let fm = FileManager.default
-                    try? fm.removeItem(at: assemblyURL)
-                    guard fm.createFile(atPath: assemblyURL.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                    if !fm.fileExists(atPath: assemblyURL.path) {
+                        guard fm.createFile(atPath: assemblyURL.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                    }
                     let output = try FileHandle(forWritingTo: assemblyURL)
                     defer { try? output.close() }
+                    let chunk = total / Int64(count)
+                    let scratchSize = Int64(try output.seekToEnd())
                     var written: Int64 = 0
-                    let start = Date()
-                    var last = start
+                    var first = 0
+                    // A missing prefix part is committed only after its bytes were synchronized.
                     for n in 0..<count {
                         guard let part = segments[n] else { throw CocoaError(.fileReadNoSuchFile) }
+                        if fm.fileExists(atPath: part.path) { break }
+                        let length = n == count - 1 ? total - Int64(n) * chunk : chunk
+                        guard scratchSize >= written + length else { throw CocoaError(.fileReadCorruptFile) }
+                        written += length
+                        first += 1
+                    }
+                    // Discard uncommitted tail after interruption, retaining the original part.
+                    try output.truncate(atOffset: UInt64(written))
+                    try output.seek(toOffset: UInt64(written))
+                    let start = Date()
+                    let initial = written
+                    var last = start
+                    for n in first..<count {
+                        guard let part = segments[n] else { throw CocoaError(.fileReadNoSuchFile) }
+                        let length = n == count - 1 ? total - Int64(n) * chunk : chunk
+                        let size = ((try fm.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value
+                        guard size == length else { throw CocoaError(.fileReadCorruptFile) }
+                        guard !StorageGuard.insufficient(destination.deletingLastPathComponent(), extra: length) else { throw CocoaError(.fileWriteOutOfSpace) }
                         let input = try FileHandle(forReadingFrom: part)
                         defer { try? input.close() }
+                        var copied: Int64 = 0
                         while true {
-                            let bytes = try autoreleasepool { () throws -> Int in
-                                let data = try input.read(upToCount: 1024 * 1024) ?? Data()
-                                if !data.isEmpty { try output.write(contentsOf: data) }
-                                return data.count
-                            }
-                            if bytes == 0 { break }
-                            written += Int64(bytes)
+                            let data = try input.read(upToCount: 1024 * 1024) ?? Data()
+                            if data.isEmpty { break }
+                            try output.write(contentsOf: data)
+                            copied += Int64(data.count)
+                            written += Int64(data.count)
                             let now = Date()
                             if now.timeIntervalSince(last) >= 0.5 {
                                 last = now
                                 let done = written
-                                let speed = Double(done) / max(0.1, now.timeIntervalSince(start))
+                                let speed = Double(done - initial) / max(0.1, now.timeIntervalSince(start))
                                 await self.reportAssembly(id, done: done, total: total, speed: speed)
                             }
                         }
+                        guard copied == length else { throw CocoaError(.fileReadCorruptFile) }
+                        try output.synchronize()
+                        try fm.removeItem(at: part)
                     }
                     try output.synchronize()
                     let actual = ((try fm.attributesOfItem(atPath: assemblyURL.path)[.size]) as? NSNumber)?.int64Value ?? -1
@@ -1201,13 +1602,17 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.items[i].receivedBytes = actual
                 self.items[i].expectedBytes = total
                 self.items[i].progress = 1
+                self.performance.sample(manager: self)
                 self.items[i].state = .completed
+                self.performance.sample(manager: self)
                 self.items[i].errorMessage = nil
                 self.items[i].speedBytesPerSecond = nil
                 self.items[i].estimatedSecondsRemaining = 0
                 self.rateLimitRetries[id] = nil
+                self.networkRetries[id] = nil
                 self.taskReceivedBytes[id] = nil
                 self.progressSamples[id] = nil
+                self.speedWindows[id] = nil
                 // Never delete source parts unless the completed metadata is durable.
                 if let data = try? JSONEncoder().encode(self.items), (try? data.write(to: self.metadataURL, options: .atomic)) != nil {
                     self.cleanSegments(id)
@@ -1215,7 +1620,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.postCompletionNotification(for: id)
                 if #available(iOS 16.2, *) { self.endLiveActivity(for: id, finalStatus: "Descarga completada") }
             } catch {
-                try? FileManager.default.removeItem(at: assemblyURL)
+                // Preserve committed prefix and remaining source parts for resume.
                 guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
                 self.items[i].state = .paused
                 self.items[i].progress = 0.999
@@ -1393,9 +1798,13 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 return
             }
 
-            if status == 429 {
+            if [408, 429, 500, 502, 503, 504].contains(status) {
                 try? FileManager.default.removeItem(at: stagingURL)
-                self.handleRateLimit(id, response: downloadTask.response)
+                if (self.segmentCountByID[id] ?? 1) > 1 {
+                    self.retryRange(info, taskID: downloadTask.taskIdentifier, response: downloadTask.response)
+                } else {
+                    self.handleRateLimit(id, response: downloadTask.response, networkError: status != 429)
+                }
                 return
             }
 
@@ -1444,11 +1853,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     try? FileManager.default.removeItem(at: part)
                     try FileManager.default.moveItem(at: stagingURL, to: part)
                     self.finishedSegments[id, default: [:]][info.segment] = part
+                    self.completedSegmentBytesByID[id, default: 0] += actual
                     self.taskReceivedBytes[id]?[downloadTask.taskIdentifier] = nil
                     self.pendingSegments[id, default: 1] -= 1
-                    self.activeThreadsByID[id] = self.pendingSegments[id] ?? 0
+                    self.rangeFailures[id]?[info.segment] = nil
                     self.taskInfo[downloadTask.taskIdentifier] = nil
+                    self.scheduleRanges(id)
                     self.updateAggregateProgress(for: id)
+                    self.saveItems() // persist the completed range boundary before more work
                     self.finishIfReady(id)
                 } catch {
                     self.fail(id, reason: "Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el segmento \(info.segment + 1): \(error.localizedDescription)")
@@ -1481,6 +1893,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     try FileManager.default.moveItem(at: stagingURL, to: destination)
                     self.items[index].localFileName = name
                     self.rateLimitRetries[id] = nil
+                self.networkRetries[id] = nil
                     self.items[index].receivedBytes = actual
                     self.items[index].expectedBytes = expected
                     self.items[index].progress = 1
@@ -1488,6 +1901,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.items[index].errorMessage = nil
                     self.taskReceivedBytes[id] = nil
                     self.progressSamples[id] = nil
+                self.speedWindows[id] = nil
                     self.items[index].speedBytesPerSecond = nil
                     self.items[index].estimatedSecondsRemaining = 0
                     self.taskInfo[downloadTask.taskIdentifier] = nil
@@ -1506,8 +1920,115 @@ extension DownloadManager: URLSessionDownloadDelegate {
         if nsError.code == NSURLErrorCancelled { return }
         Task { @MainActor in
             guard let info = self.taskInfo[task.taskIdentifier] else { return }
-            self.taskInfo[task.taskIdentifier] = nil
-            self.fail(info.itemID, reason: error.localizedDescription)
+            guard self.items.contains(where: { $0.id == info.itemID && $0.state == .downloading }) else { return }
+            let transient = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed]
+            if nsError.domain == NSURLErrorDomain && transient.contains(nsError.code) {
+                if (self.segmentCountByID[info.itemID] ?? 1) > 1 {
+                    self.retryRange(info, taskID: task.taskIdentifier, response: nil)
+                } else { self.handleRateLimit(info.itemID, response: nil, networkError: true) }
+            } else {
+                self.taskInfo[task.taskIdentifier] = nil
+                self.fail(info.itemID, reason: error.localizedDescription)
+            }
         }
+    }
+}
+
+
+// Process physical footprint, not device-wide or WebKit subprocess memory.
+@MainActor
+final class PerformanceMonitor: ObservableObject {
+    struct Record: Codable, Identifiable {
+        let id: UUID
+        var name: String
+        var peak: UInt64 = 0
+        var assemblyPeak: UInt64 = 0
+        var samples: Int = 0
+        var assemblySeconds: Double = 0
+        var lastState: String = ""
+        var updated: Date = Date()
+    }
+    @Published private(set) var current: UInt64 = 0
+    @Published private(set) var peak: UInt64 = 0
+    @Published private(set) var average: Double = 0
+    @Published private(set) var graph: [UInt64] = []
+    @Published private(set) var thermal = "—"
+    @Published private(set) var records: [Record] = []
+    @Published private(set) var available: UInt64? = nil
+    private var count = 0
+    private var timer: Timer?
+    private var assemblyStarts: [UUID: TimeInterval] = [:]
+    private var lastSave = Date.distantPast
+    private var lastSample = Date.distantPast
+    private let key = "td.performance.history.v1"
+    func start(manager: DownloadManager) {
+        guard timer == nil else { return }
+        if let data = UserDefaults.standard.data(forKey: key), let old = try? JSONDecoder().decode([Record].self, from: data) { records = old }
+        sample(manager: manager)
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self, weak manager] _ in
+            Task { @MainActor in
+                guard let self, let manager else { return }
+                manager.checkStorage()
+                manager.tickSmartHTTP()
+                if Date().timeIntervalSince(self.lastSample) >= 4 { self.sample(manager: manager) }
+            }
+        }
+        timer?.tolerance = 0.2
+    }
+    private func footprint() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let capacity = Int(n)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : nil
+    }
+    func sample(manager: DownloadManager) {
+        lastSample = Date()
+        guard let value = footprint() else { return }
+        current = value; peak = max(peak, value); count += 1
+        average += (Double(value) - average) / Double(count)
+        graph.append(value); if graph.count > 60 { graph.removeFirst() }
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "Nominal"
+        case .fair: thermal = "Fair"
+        case .serious: thermal = "Serious"
+        case .critical: thermal = "Critical"
+        @unknown default: thermal = "Unknown"
+        }
+        available = UInt64(os_proc_available_memory())
+        let now = ProcessInfo.processInfo.systemUptime
+        var changed = false
+        var nextRecords = records
+        for item in manager.items {
+            let active = item.state == .downloading || item.state == .verifying
+            guard active || nextRecords.contains(where: { $0.id == item.id }) else { continue }
+            if !nextRecords.contains(where: { $0.id == item.id }) { nextRecords.insert(Record(id: item.id, name: item.fileName), at: 0) }
+            guard let i = nextRecords.firstIndex(where: { $0.id == item.id }) else { continue }
+            if nextRecords[i].lastState != item.state.rawValue { changed = true; nextRecords[i].lastState = item.state.rawValue }
+            if active {
+                nextRecords[i].peak = max(nextRecords[i].peak, value); nextRecords[i].samples += 1; nextRecords[i].updated = Date()
+            }
+            if item.state == .verifying {
+                nextRecords[i].assemblyPeak = max(nextRecords[i].assemblyPeak, value)
+                if assemblyStarts[item.id] == nil { assemblyStarts[item.id] = now }
+            } else if let start = assemblyStarts.removeValue(forKey: item.id) {
+                nextRecords[i].assemblySeconds += max(0, now - start); changed = true
+            }
+        }
+        if nextRecords.count > 100 { nextRecords = Array(nextRecords.prefix(100)) }
+        if changed || manager.items.contains(where: { $0.state == .downloading || $0.state == .verifying }) { records = nextRecords }
+        if changed || Date().timeIntervalSince(lastSave) >= 30 {
+            if let data = try? JSONEncoder().encode(records) { UserDefaults.standard.set(data, forKey: key) }
+            lastSave = Date()
+        }
+    }
+    func resetSession() { peak = current; average = 0; count = 0; graph = [] }
+    static func format(_ bytes: UInt64) -> String { String(format: "%.1f MiB", Double(bytes) / 1048576) }
+    var report: String {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
+        let history = (try? encoder.encode(records)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return "TikiDownload 1.9.9\nProcess footprint: \(current) bytes\nSession sampled peak: \(peak) bytes\nThermal: \(thermal)\nHistory (shared process footprint, bytes):\n" + history
     }
 }

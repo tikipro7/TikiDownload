@@ -8,7 +8,15 @@ final class TikiDownloadAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        BuzzUploads.shared.connect()
         return true
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        if identifier == BuzzUploads.identifier {
+            BuzzUploads.shared.backgroundCompletion = completionHandler
+            BuzzUploads.shared.connect()
+        } else { completionHandler() }
     }
 
     func userNotificationCenter(

@@ -156,7 +156,9 @@ struct BrowserView: View {
                     store.selectedTab?.webView.goForward()
                 }
                 HStack(spacing: 8) {
-                    Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.green.opacity(0.9))
+                    Image(systemName: browserAddressIsSecure ? "lock.fill" : "globe")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(browserAddressIsSecure ? Color.green.opacity(0.95) : settings.mutedForeground)
                     TextField(settings.text("Buscar o escribir dirección", "Search or enter address"), text: Binding(
                         get: { store.selectedTab?.addressText ?? "" },
                         set: { store.selectedTab?.addressText = $0 }
@@ -174,11 +176,11 @@ struct BrowserView: View {
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 12)
-                .modifier(BrowserGlassSurface(radius: 17, tint: .white.opacity(0.065)))
+                .modifier(BrowserGlassSurface(radius: 17, tint: .white.opacity(0.12)))
                 Button { store.addTab() } label: {
                     Image(systemName: "plus").font(.headline.weight(.semibold))
                         .frame(width: 40, height: 40)
-                        .modifier(BrowserGlassSurface(radius: 20, tint: accent.opacity(0.13)))
+                        .modifier(BrowserGlassSurface(radius: 20, tint: accent.opacity(0.23)))
                 }
                 .buttonStyle(.plain).foregroundStyle(settings.foreground)
             }
@@ -187,7 +189,7 @@ struct BrowserView: View {
 
             if let selected = store.selectedTab,
                let parentID = selected.parentTabID,
-               let parent = store.tabs.first(where: { $0.id == parentID }) {
+               store.tabs.contains(where: { $0.id == parentID }) {
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                         store.returnToParent(of: selected)
@@ -198,13 +200,25 @@ struct BrowserView: View {
                         .foregroundStyle(settings.foreground)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 13).padding(.vertical, 10)
-                        .modifier(BrowserGlassSurface(radius: 14, tint: accent.opacity(0.14)))
+                        .modifier(BrowserGlassSurface(radius: 14, tint: accent.opacity(0.23)))
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Regresa a la pestaña que abrió esta ventana")
             }
 
             if !store.tabs.isEmpty {
+                HStack(spacing: 7) {
+                    Label(settings.text("PESTAÑAS", "TABS"), systemImage: "square.on.square")
+                        .font(.system(size: 9, weight: .bold)).tracking(1.1)
+                        .foregroundStyle(settings.mutedForeground)
+                    Text("\(store.tabs.count)")
+                        .font(.system(size: 10, weight: .bold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle(settings.accent)
+                    Spacer()
+                    Text(settings.text("Mantén una página abierta mientras revisas otra", "Keep one page open while checking another"))
+                        .font(.system(size: 9, weight: .medium)).foregroundStyle(settings.mutedForeground).lineLimit(1)
+                }
+                .padding(.horizontal, 3)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(store.tabs) { tab in
@@ -219,7 +233,7 @@ struct BrowserView: View {
                                 }.foregroundStyle(settings.mutedForeground)
                             }
                             .padding(.horizontal, 11).padding(.vertical, 9)
-                            .modifier(BrowserGlassSurface(radius: 18, tint: store.selectedID == tab.id ? accent.opacity(0.17) : .white.opacity(0.035)))
+                            .modifier(BrowserGlassSurface(radius: 18, tint: store.selectedID == tab.id ? accent.opacity(0.27) : .white.opacity(0.035)))
                         }
                     }
                     .padding(.vertical, 2)
@@ -235,16 +249,22 @@ struct BrowserView: View {
                 }
             }
             .background(.white)
-            .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(.white.opacity(0.15), lineWidth: 0.9))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
         }
         .padding(.horizontal, 16)
+    }
+
+    private var browserAddressIsSecure: Bool {
+        (store.selectedTab?.addressText.lowercased().hasPrefix("https://") ?? false)
     }
 
     private func navButton(_ symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol).font(.subheadline.weight(.semibold))
-                .frame(width: 34, height: 42)
+                .frame(width: 36, height: 42)
+                .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .disabled(!enabled)
         .foregroundStyle(enabled ? settings.foreground.opacity(0.9) : settings.mutedForeground.opacity(0.35))
@@ -256,13 +276,7 @@ private struct BrowserGlassSurface: ViewModifier {
     var radius: CGFloat
     var tint: Color
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        } else {
-            content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(.white.opacity(0.13), lineWidth: 0.8))
-        }
+        content.modifier(GlassSurface(cornerRadius: radius, tint: tint))
     }
 }
 
