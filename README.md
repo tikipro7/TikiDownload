@@ -223,3 +223,7 @@ Las nuevas funciones de recuperación, transferencia directa y TikiArchive requi
 **Repository:** https://github.com/tikipro7/TikiDownload
 
 **Project Vision:** Build a high-performance native iOS download manager capable of handling massive files, adaptive network transfers, persistent recovery, direct cloud uploads and large-scale archive extraction without unnecessary storage duplication.
+
+---
+
+© 2026 Tiki. Todos los derechos reservados.
