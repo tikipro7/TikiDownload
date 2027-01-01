@@ -16,9 +16,26 @@ cut1=len(data)//3; cut2=(len(data)*2)//3
 for i,chunk in enumerate((data[:cut1],data[cut1:cut2],data[cut2:]),1):
     open(f'{root}/sample.{i:03d}','wb').write(chunk)
 PY
+ARCHIVE_FLAGS=()
+if command -v pkg-config >/dev/null && pkg-config --exists libarchive; then
+  read -r -a ARCHIVE_FLAGS <<< "$(pkg-config --cflags --libs libarchive)"
+elif [[ "$(uname -s)" == Darwin ]]; then
+  ARCHIVE_FLAGS=(-larchive)
+else
+  echo "libarchive development headers not available"; exit 1
+fi
+RUST_FLAGS=()
+if [[ -n "${TD_RUST_LIB:-}" ]]; then
+  RUST_FLAGS=(-DTIKI_TEST_RUST "$TD_RUST_LIB")
+  if [[ "$(uname -s)" == Darwin ]]; then
+    RUST_FLAGS+=(-framework Security -framework SystemConfiguration -lresolv -liconv)
+  else
+    RUST_FLAGS+=(-lpthread -ldl -lm)
+  fi
+fi
 "${CC:-clang}" -D_XOPEN_SOURCE=700 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -std=c11 -Wall -Wextra -Werror -I"$ROOT/TikiDownload" \
   "$ROOT/TikiDownload/ArchiveBridge.c" "$ROOT/Tests/archive_stream_test.c" \
-  $(pkg-config --cflags --libs libarchive) -o "$TMP/archive_stream_test"
+  "${RUST_FLAGS[@]}" "${ARCHIVE_FLAGS[@]}" -o "$TMP/archive_stream_test"
 "$TMP/archive_stream_test" "$TMP/out" "$TMP/sample.001" "$TMP/sample.002" "$TMP/sample.003"
 [[ -f "$TMP/out/folder/readme.txt" ]]
 [[ -f "$TMP/out/payload.bin" ]]

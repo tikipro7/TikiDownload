@@ -70,7 +70,7 @@ private actor NativeTorrentEngine {
         let realRoot=TorrentPaths.downloads.resolvingSymlinksInPath().standardizedFileURL.path
         let realOutput=output.resolvingSymlinksInPath().standardizedFileURL.path
         guard realOutput==realRoot+"/"+record.folder else {
-            throw NSError(domain:"TikiTorrent",code:2,userInfo:[NSLocalizedDescriptionKey:"Unsafe torrent destination"])
+            throw NSError(domain:"TikiTorrent",code:2,userInfo:[NSLocalizedDescriptionKey:L10n.t("Destino de torrent no seguro","Unsafe torrent destination")])
         }
         try start()
         var error=[CChar](repeating:0,count:Self.capacity)
@@ -240,18 +240,18 @@ final class TorrentCenter: ObservableObject {
     func importFiles(_ urls:[URL]) {
         launch()
         importNotice = nil
-        guard !urls.isEmpty else { message="No se recibió ningún archivo / No file received"; return }
+        guard !urls.isEmpty else { message=L10n.t("No se recibió ningún archivo","No file received"); return }
         var imported=0
         var failures:[String]=[]
         for url in urls {
-            guard url.pathExtension.lowercased()=="torrent" else { failures.append(url.lastPathComponent + ": selecciona un archivo .torrent"); continue }
+            guard url.pathExtension.lowercased()=="torrent" else { failures.append(url.lastPathComponent + L10n.t(": selecciona un archivo .torrent",": select a .torrent file")); continue }
             let scoped=url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let id=UUID()
             do {
                 let attrs=try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey])
                 guard attrs.isRegularFile==true, let size=attrs.fileSize, size>0, size<=16*1024*1024 else {
-                    throw NSError(domain:"TikiTorrent",code:3,userInfo:[NSLocalizedDescriptionKey:"Invalid .torrent file or metadata exceeds 16 MiB"])
+                    throw NSError(domain:"TikiTorrent",code:3,userInfo:[NSLocalizedDescriptionKey:L10n.t("Archivo .torrent no válido o metadatos de más de 16 MiB","Invalid .torrent file or metadata exceeds 16 MiB")])
                 }
                 try TorrentPaths.ensure()
                 // The document picker returns a local copy. Also support security-scoped external URLs.
@@ -271,7 +271,7 @@ final class TorrentCenter: ObservableObject {
                 failures.append(url.lastPathComponent + ": " + error.localizedDescription)
             }
         }
-        if imported>0 { importNotice="\(imported) torrent(s) · Importado / Imported" }
+        if imported>0 { importNotice=L10n.t("\(imported) torrent(s) · Importado","\(imported) torrent(s) · Imported") }
         if !failures.isEmpty { message=failures.joined(separator:"\n") }
     }
     func addMagnet(_ value:String) {
@@ -279,7 +279,7 @@ final class TorrentCenter: ObservableObject {
         let text=value.trimmingCharacters(in:.whitespacesAndNewlines)
         guard text.utf8.count<=65536, let parts=URLComponents(string:text),
               parts.scheme?.lowercased()=="magnet", parts.queryItems?.contains(where:{$0.name=="xt" && ($0.value?.hasPrefix("urn:btih:")==true || $0.value?.hasPrefix("urn:btmh:")==true)})==true else {
-            message="Invalid magnet / Enlace magnet no válido"; return
+            message=L10n.t("Enlace magnet no válido","Invalid magnet"); return
         }
         let id=UUID(), name=parts.queryItems?.first(where:{$0.name=="dn"})?.value ?? "Magnet"
         do { try append(TorrentRecord(id:id,name:name,magnet:text,folder:folderName(name,id:id),paused:false)) }
@@ -289,7 +289,7 @@ final class TorrentCenter: ObservableObject {
         var record=input
         if self.records.contains(where: { !$0.paused }) && StorageGuard.insufficient(TorrentPaths.downloads) {
             record.paused=true
-            message="Espacio bajo: torrent importado en pausa. / Low storage: imported paused."
+            message=L10n.t("Espacio bajo: torrent importado en pausa.","Low storage: imported paused.")
         }
         records.append(record)
         do { try persist() }
@@ -310,7 +310,7 @@ final class TorrentCenter: ObservableObject {
     }
     func setPaused(_ record:TorrentRecord,_ paused:Bool) {
         if !paused && StorageGuard.insufficient(TorrentPaths.downloads) {
-            message="Libera espacio antes de reanudar. / Free storage before resuming."
+            message=L10n.t("Libera espacio antes de reanudar.","Free storage before resuming.")
             return
         }
         guard pending.insert(record.id).inserted else { return }
@@ -366,7 +366,7 @@ final class TorrentCenter: ObservableObject {
                 if self.records.contains(where: { !$0.paused }) && StorageGuard.insufficient(TorrentPaths.downloads) {
                     for record in self.records where !record.paused && !self.pending.contains(record.id) {
                         if let value=values[record.id],value.state != 4 && value.state != 5 {
-                            self.message="Espacio bajo: torrents pausados. Libera espacio y reanuda. / Low storage: torrents paused."
+                            self.message=L10n.t("Espacio bajo: torrents pausados. Libera espacio y reanuda.","Low storage: torrents paused. Free up storage and resume.")
                             self.setPaused(record,true)
                         }
                     }
@@ -448,9 +448,9 @@ struct TorrentView: View {
                     }
                     Picker(t("Rendimiento","Performance"),selection:$center.profile) {
                         Text(t("Ahorro","Eco")).tag(0)
-                        Text("Smart").tag(1)
+                        Text(t("Inteligente","Smart")).tag(1)
                         Text("Turbo").tag(2)
-                        Text("Adaptive").tag(3)
+                        Text(t("Adaptativo","Adaptive")).tag(3)
                     }.pickerStyle(.segmented)
                     Text(center.effectiveProfile==0 ? t("Perfil de ahorro activo · 60 conexiones máximas","Eco active · 60 connection limit") : center.effectiveProfile==2 ? t("Turbo · 250 conexiones máximas","Turbo · 250 connection limit") : t("Inteligente · 160 conexiones máximas","Smart · 160 connection limit"))
                         .font(.caption).foregroundStyle(.secondary)
@@ -554,7 +554,7 @@ struct TorrentView: View {
                             Label(bytes(Int64(s.down))+"/s",systemImage:"arrow.down")
                             Label(bytes(Int64(s.up))+"/s",systemImage:"arrow.up")
                             Spacer()
-                            Text("\(s.peers) peers · \(s.seeds) seeds")
+                            Text(t("\(s.peers) peers · \(s.seeds) semillas","\(s.peers) peers · \(s.seeds) seeds"))
                         }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         if s.down>0 && s.total>s.done {
                             let remaining=Double(s.total-s.done)/Double(s.down)

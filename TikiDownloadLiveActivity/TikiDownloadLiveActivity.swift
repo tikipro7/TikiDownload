@@ -23,6 +23,11 @@ struct DownloadRing: View {
 }
 
 struct TikiDownloadLiveActivityWidget: Widget {
+    // Extension target cannot see the app's L10n; pick es/en inline.
+    private static func t(_ spanish: String, _ english: String) -> String {
+        (Locale.preferredLanguages.first ?? "en").lowercased().hasPrefix("es") ? spanish : english
+    }
+
     private static func speed(_ bytes: Double) -> String {
         if bytes >= 1_000_000 { return String(format: "%.1f MB/s", bytes / 1_000_000) }
         return String(format: "%.0f KB/s", max(0, bytes) / 1_000)
@@ -60,13 +65,13 @@ struct TikiDownloadLiveActivityWidget: Widget {
                 HStack {
                     Label(context.state.status, systemImage: "arrow.down.circle")
                     Spacer()
-                    Text("\(context.state.threads) hilos")
+                    Text(Self.t("\(context.state.threads) hilos","\(context.state.threads) threads"))
                 }
                 .font(.caption2)
                 HStack {
-                    Text(context.state.etaSeconds > 0 ? "Quedan " + Self.duration(context.state.etaSeconds) : "Calculando tiempo")
+                    Text(context.state.etaSeconds > 0 ? Self.t("Quedan ","") + Self.duration(context.state.etaSeconds) + Self.t(""," left") : Self.t("Calculando tiempo","Calculating time"))
                     Spacer()
-                    Text(context.state.expectedBytes > 0 ? String(format: "%.2f%%", context.state.progress * 100) : "Tamaño desconocido")
+                    Text(context.state.expectedBytes > 0 ? String(format: "%.2f%%", context.state.progress * 100) : Self.t("Tamaño desconocido","Unknown size"))
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -94,7 +99,7 @@ struct TikiDownloadLiveActivityWidget: Widget {
                         HStack(spacing: 8) {
                             Text(Self.speed(context.state.speedBytesPerSecond))
                             Text("·")
-                            Text("\(context.state.threads) hilos")
+                            Text(Self.t("\(context.state.threads) hilos","\(context.state.threads) threads"))
                         }
                         .font(.caption2).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.8)

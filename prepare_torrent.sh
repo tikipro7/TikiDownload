@@ -6,7 +6,7 @@ PREFIX="$CACHE/ios"
 LT=2.0.14
 SSL=3.5.10
 BOOST=1.86.0
-KEY="$LT/$SSL/$BOOST/4"
+KEY="$LT/$SSL/$BOOST/5-rust"
 if [[ -f "$PREFIX/.version" && "$(cat "$PREFIX/.version")" == "$KEY" && -f "$PREFIX/lib/libtiki_torrent.a" && -f "$PREFIX/lib/libssl.a" && -f "$PREFIX/lib/libcrypto.a" && -f "$PREFIX/cacert.pem" ]]; then exit 0; fi
 command -v cmake >/dev/null || { echo "Instala CMake: brew install cmake"; exit 1; }
 mkdir -p "$CACHE" "$PREFIX/lib" "$PREFIX/licenses"
@@ -16,6 +16,7 @@ if [[ ! -f "$LT_SRC/CMakeLists.txt" ]]; then
     git clone --depth 1 --branch "v$LT" --recurse-submodules --shallow-submodules https://github.com/arvidn/libtorrent.git "$LT_SRC"
 fi
 [[ "$(git -C "$LT_SRC" rev-parse HEAD)" == "aab2a10e2f60d9eac78e885a696736d043527794" ]] || { echo "La versión de libtorrent no coincide"; exit 1; }
+python3 "$ROOT/TorrentNative/patch_rust_hash.py" "$LT_SRC"
 BOOST_DIR="$CACHE/boost_1_86_0"
 if [[ ! -f "$BOOST_DIR/boost/version.hpp" ]]; then
     fetch "https://archives.boost.io/release/$BOOST/source/boost_1_86_0.tar.bz2" "$CACHE/boost.tar.bz2"
@@ -45,7 +46,7 @@ if [[ ! -f "$SSL_OUT/lib/libssl.a" || ! -f "$SSL_OUT/lib/libcrypto.a" ]]; then
         make install_sw
     )
 fi
-cmake -S "$ROOT/TorrentNative" -B "$CACHE/build-sdkfix" \
+cmake -S "$ROOT/TorrentNative" -B "$CACHE/build-rust250" \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDK" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 \
@@ -57,9 +58,9 @@ cmake -S "$ROOT/TorrentNative" -B "$CACHE/build-sdkfix" \
   -DOPENSSL_CRYPTO_LIBRARY="$SSL_OUT/lib/libcrypto.a" \
   -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
   -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH
-cmake --build "$CACHE/build-sdkfix" --config Release --target tiki_torrent_bridge --parallel 2
-BRIDGE="$(find "$CACHE/build-sdkfix" -name libtiki_torrent_bridge.a -type f -print -quit)"
-RASTER="$(find "$CACHE/build-sdkfix" -name libtorrent-rasterbar.a -type f -print -quit)"
+cmake --build "$CACHE/build-rust250" --config Release --target tiki_torrent_bridge --parallel 2
+BRIDGE="$(find "$CACHE/build-rust250" -name libtiki_torrent_bridge.a -type f -print -quit)"
+RASTER="$(find "$CACHE/build-rust250" -name libtorrent-rasterbar.a -type f -print -quit)"
 [[ -n "$BRIDGE" && -n "$RASTER" ]] || { echo "No se encontraron las bibliotecas estáticas de torrent"; exit 1; }
 xcrun libtool -static -o "$PREFIX/lib/libtiki_torrent.a" "$BRIDGE" "$RASTER"
 cp "$SSL_OUT/lib/libssl.a" "$SSL_OUT/lib/libcrypto.a" "$PREFIX/lib/"

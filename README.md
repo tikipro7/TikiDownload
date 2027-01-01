@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-2.4.1-blue?style=flat-square" alt="Version 2.4.1">
+  <img src="https://img.shields.io/badge/version-2.5.15-blue?style=flat-square" alt="Version 2.5.15">
   <img src="https://img.shields.io/badge/iOS-17%2B-black?style=flat-square&logo=apple" alt="iOS 17+">
   <img src="https://img.shields.io/badge/Swift-SwiftUI-orange?style=flat-square&logo=swift" alt="SwiftUI">
 </p>
@@ -240,6 +240,17 @@ TikiDownload 2.4.0 represents the evolution of the original architecture toward 
 
 The new recovery, direct transfer, and TikiArchive features require build validation and prolonged testing on iOS devices before they can be considered fully verified.
 
+## What's New in 2.5.15 / Novedades 2.5.15
+
+- Renewed interface / Interfaz renovada.
+- Expanded archive extraction with libarchive, remote ZIP stream-extract, create ZIP and extraction history. / Extracción ampliada con libarchive, ZIP stream-extract remoto, crear ZIP e historial.
+- SHA-256/MD5 checksum, duplicate detector and free-space warning. / Checksum SHA-256/MD5, detector de duplicados y aviso de espacio.
+- Full English/Spanish bilingual UI. / Interfaz bilingüe completa inglés/español.
+- Built-in cache cleaner in Settings, downloads protected. / Limpiador de caché propio en Ajustes, descargas protegidas.
+- Downloads never restart from zero. / Las descargas no reinician a 0.
+
+Credits: UnFox (https://unfox.dev) as extraction reference; libarchive, liblzma/XZ, zstd, lz4 and bzip2 under their licenses.
+
 **Developer:** Tiki  
 **Repository:** https://github.com/tikipro7/TikiDownload
 
@@ -467,6 +478,17 @@ TikiDownload 2.4.0 representa la evolución de la arquitectura original hacia un
 **Estado de desarrollo:** activo.
 
 Las nuevas funciones de recuperación, transferencia directa y TikiArchive requieren validación de compilación y pruebas prolongadas en dispositivos iOS antes de considerarse completamente verificadas.
+
+## What's New in 2.5.15 / Novedades 2.5.15
+
+- Renewed interface / Interfaz renovada.
+- Expanded archive extraction with libarchive, remote ZIP stream-extract, create ZIP and extraction history. / Extracción ampliada con libarchive, ZIP stream-extract remoto, crear ZIP e historial.
+- SHA-256/MD5 checksum, duplicate detector and free-space warning. / Checksum SHA-256/MD5, detector de duplicados y aviso de espacio.
+- Full English/Spanish bilingual UI. / Interfaz bilingüe completa inglés/español.
+- Built-in cache cleaner in Settings, downloads protected. / Limpiador de caché propio en Ajustes, descargas protegidas.
+- Downloads never restart from zero. / Las descargas no reinician a 0.
+
+Credits: UnFox (https://unfox.dev) as extraction reference; libarchive, liblzma/XZ, zstd, lz4 and bzip2 under their licenses.
 
 **Developer:** Tiki  
 **Repository:** https://github.com/tikipro7/TikiDownload

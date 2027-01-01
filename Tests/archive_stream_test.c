@@ -13,7 +13,11 @@ int main(int argc, char **argv) {
     for (int i=2;i<argc;i++) paths[i-2]=argv[i];
     paths[argc-2]=NULL;
     char error[2048]={0};
+    #ifdef TIKI_TEST_RUST
+    int rc=td_rust_extract(paths,argv[1],"",progress_cb,NULL,error,sizeof(error));
+#else
     int rc=td_extract(paths,argv[1],"",progress_cb,NULL,error,sizeof(error));
+#endif
     free(paths);
     if (rc!=0) { fprintf(stderr,"extract failed: %s\n",error); return 1; }
     puts("archive stream test passed");

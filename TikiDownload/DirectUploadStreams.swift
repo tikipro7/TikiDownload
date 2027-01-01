@@ -9,7 +9,7 @@ struct TikiGoFileMultipartBody {
     let contentLength: Int64
 
     init?(fileURL: URL, fileName: String, fileSize: Int64, boundary: String) {
-        guard fileSize > 0 else { return nil }
+        guard fileSize > 0, fileSize < Int64.max - 65536, fileName.utf8.count < 32768, boundary.utf8.count < 1024 else { return nil }
         let safeName = fileName
             .replacingOccurrences(of: "\r", with: "_")
             .replacingOccurrences(of: "\n", with: "_")
@@ -23,61 +23,75 @@ struct TikiGoFileMultipartBody {
         self.contentLength = Int64(self.prefix.count) + fileSize + Int64(self.suffix.count)
     }
 
-    func makeStream() -> InputStream? {
-        guard let fileStream = InputStream(url: fileURL) else { return nil }
-        return TikiMultipartFileInputStream(streams: [InputStream(data: prefix), fileStream, InputStream(data: suffix)])
+    func makePump(onFailure: @escaping (Error) -> Void = { _ in }) -> TikiMultipartPump? {
+        var input: InputStream?
+        var output: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 256 * 1024, inputStream: &input, outputStream: &output)
+        guard let input, let output else { return nil }
+        let pump = TikiMultipartPump(input: input, output: output)
+        pump.start(body: self, onFailure: onFailure)
+        return pump
     }
 }
 
-/// Reads several streams sequentially. It never materializes the selected file
-/// into Data and therefore uses only a small fixed amount of memory.
-final class TikiMultipartFileInputStream: InputStream {
-    private let streams: [InputStream]
-    private var currentIndex = 0
-    private var didOpen = false
-    private var didClose = false
-
-    init(streams: [InputStream]) {
-        self.streams = streams
-        super.init(data: Data())
+/// Only a concrete Foundation stream is handed to CFNetwork. The producer
+/// writes bounded blocks into its paired output, never stages a full file.
+final class TikiMultipartPump: @unchecked Sendable {
+    let input: InputStream
+    private let output: OutputStream
+    private let lock = NSLock()
+    private var stopped = false
+    init(input: InputStream, output: OutputStream) {
+        self.input = input; self.output = output
     }
+    func cancel() { lock.lock(); stopped = true; lock.unlock() }
+    private var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
-    override func open() {
-        guard !didOpen, !didClose else { return }
-        didOpen = true
-        if !streams.isEmpty { streams[0].open() }
-    }
-
-    override func close() {
-        guard !didClose else { return }
-        didClose = true
-        streams.forEach { $0.close() }
-    }
-
-    override var hasBytesAvailable: Bool {
-        !didClose && currentIndex < streams.count
-    }
-
-    override var streamStatus: Stream.Status {
-        if didClose { return .closed }
-        if !didOpen { return .notOpen }
-        return currentIndex >= streams.count ? .atEnd : .open
-    }
-
-    override var streamError: Error? {
-        currentIndex < streams.count ? streams[currentIndex].streamError : nil
-    }
-
-    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
-        guard didOpen, !didClose, len > 0 else { return -1 }
-        while currentIndex < streams.count {
-            let count = streams[currentIndex].read(buffer, maxLength: len)
-            if count > 0 { return count }
-            if count < 0 { return -1 }
-            streams[currentIndex].close()
-            currentIndex += 1
-            if currentIndex < streams.count { streams[currentIndex].open() }
+    func start(body: TikiGoFileMultipartBody, onFailure: @escaping (Error) -> Void) {
+        DispatchQueue.global(qos: .utility).async { [self] in
+            output.open()
+            defer { output.close() }
+            do {
+                try write(body.prefix)
+                let file = try FileHandle(forReadingFrom: body.fileURL)
+                defer { try? file.close() }
+                var remaining = body.contentLength - Int64(body.prefix.count) - Int64(body.suffix.count)
+                while remaining > 0 {
+                    if cancelled { throw CancellationError() }
+                    let count = Int(min(remaining, 64 * 1024))
+                    guard let chunk = try file.read(upToCount: count), !chunk.isEmpty else {
+                        throw URLError(.requestBodyStreamExhausted)
+                    }
+                    try write(chunk)
+                    remaining -= Int64(chunk.count)
+                }
+                guard (try file.read(upToCount: 1) ?? Data()).isEmpty else {
+                    throw URLError(.requestBodyStreamExhausted)
+                }
+                try write(body.suffix)
+            } catch {
+                if !cancelled { onFailure(error) }
+            }
         }
-        return 0
+    }
+    private func write(_ data: Data) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var offset = 0
+            var lastProgress = Date()
+            while offset < raw.count {
+                if cancelled { throw CancellationError() }
+                if output.streamStatus == .error || output.streamStatus == .closed || output.streamStatus == .atEnd {
+                    throw output.streamError ?? URLError(.networkConnectionLost)
+                }
+                if output.hasSpaceAvailable {
+                    let n = output.write(base.advanced(by: offset), maxLength: min(16 * 1024, raw.count - offset))
+                    if n < 0 { throw output.streamError ?? URLError(.networkConnectionLost) }
+                    if n > 0 { offset += n; lastProgress = Date(); continue }
+                }
+                if Date().timeIntervalSince(lastProgress) > 120 { throw URLError(.timedOut) }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
     }
 }

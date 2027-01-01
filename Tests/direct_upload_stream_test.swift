@@ -7,12 +7,14 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: root) }
 
         let source = root.appendingPathComponent("large-file.bin")
-        let payload = Data((0..<4096).map { UInt8($0 % 251) })
+        let payload = Data((0..<1048576).map { UInt8($0 % 251) })
         try payload.write(to: source)
         let boundary = "Tiki-Test-Boundary"
         guard let body = TikiGoFileMultipartBody(fileURL: source, fileName: "demo.bin", fileSize: Int64(payload.count), boundary: boundary),
-              let stream = body.makeStream() else { fatalError("Could not create multipart stream") }
+              let pump = body.makePump() else { fatalError("Could not create multipart stream") }
 
+        let stream = pump.input
+        defer { pump.cancel(); stream.close() }
         stream.open()
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 257)
@@ -31,6 +33,17 @@ import Foundation
         precondition(result.suffix(expectedSuffix.count) == expectedSuffix, "Multipart suffix mismatch")
         precondition(result.dropFirst(expectedPrefix.count).prefix(payload.count) == payload, "File bytes changed")
         precondition(FileManager.default.fileExists(atPath: source.path), "Original file must remain untouched")
+        guard let retry = body.makePump() else { fatalError("Could not recreate stream") }
+        retry.input.open()
+        defer { retry.cancel(); retry.input.close() }
+        var replay = Data()
+        while true {
+            let n = retry.input.read(&buffer, maxLength: buffer.count)
+            if n == 0 { break }
+            if n < 0 { throw retry.input.streamError ?? URLError(.cannotDecodeContentData) }
+            replay.append(contentsOf: buffer.prefix(n))
+        }
+        precondition(replay == result, "Retry must reproduce original multipart body")
         print("Direct multipart stream test: OK (\(result.count) bytes, no full-file staging)")
     }
 }

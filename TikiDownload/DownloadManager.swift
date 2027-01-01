@@ -22,12 +22,25 @@ enum StorageGuard {
     }
 }
 
+/// Confirmación de duplicado (2.5.11). Solo se muestra ANTES de encolar una
+/// descarga nueva o antes de arrancar una recién agregada; nunca pausa ni
+/// toca una descarga viva con avance o segmentos guardados.
+struct DuplicatePrompt: Identifiable {
+    let id = UUID()
+    let message: String
+}
+
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var items: [DownloadItem] = []
     let performance = PerformanceMonitor()
     @Published var urlText = ""
     @Published var lastMessage: String?
+    @Published var duplicatePrompt: DuplicatePrompt?
+    // Acción pendiente tras confirmar un duplicado: agregar de todos modos o
+    // arrancar la recién agregada. Cancelar no borra nada.
+    private var pendingDuplicateAction: (() -> Void)?
+    private var allowDuplicateIDs: Set<UUID> = []
 
     private let sessionIdentifier = "com.tiki.TikiDownload.background"
     private var session: URLSession!
@@ -46,8 +59,39 @@ final class DownloadManager: NSObject, ObservableObject {
     // Cached byte count avoids repeated filesystem stat calls on every progress callback.
     private var completedSegmentBytesByID: [UUID: Int64] = [:]
     private var pendingSegments: [UUID: Int] = [:]
-    private struct RecoveryRecord: Codable { let etag: String; let total: Int64; let count: Int; let url: String }
+    private struct RecoveryRecord: Codable {
+        // `etag` is retained as the stored value for backwards compatibility with
+        // recovery manifests created by older builds. It may contain either a
+        // strong ETag or an HTTP Last-Modified date, identified by validatorHeader.
+        let etag: String
+        let validatorHeader: String
+        let total: Int64
+        let count: Int
+        let url: String
+
+        private enum CodingKeys: String, CodingKey {
+            case etag, validatorHeader, total, count, url
+        }
+
+        init(etag: String, validatorHeader: String = "ETag", total: Int64, count: Int, url: String) {
+            self.etag = etag
+            self.validatorHeader = validatorHeader
+            self.total = total
+            self.count = count
+            self.url = url
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            etag = try values.decode(String.self, forKey: .etag)
+            validatorHeader = try values.decodeIfPresent(String.self, forKey: .validatorHeader) ?? "ETag"
+            total = try values.decode(Int64.self, forKey: .total)
+            count = try values.decode(Int.self, forKey: .count)
+            url = try values.decode(String.self, forKey: .url)
+        }
+    }
     private var validators: [UUID: String] = [:]
+    private var validatorHeaders: [UUID: String] = [:]
     private func recoveryURL(_ id: UUID) -> URL { downloadsDirectory.appendingPathComponent(".\(id.uuidString).recovery.json") }
     private func recoveryRecord(_ id: UUID) -> RecoveryRecord? {
         guard let data = try? Data(contentsOf: recoveryURL(id)) else { return nil }
@@ -172,7 +216,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// aparece en Archivos > En mi iPhone > TikiDownload > Downloads.
 
     func selectDownloadsFolder(_ url: URL) throws {
-        guard assembling.isEmpty else { throw NSError(domain: "TikiDownload", code: 40, userInfo: [NSLocalizedDescriptionKey: "Espera a que termine el ensamblado."]) }
+        guard assembling.isEmpty else { throw NSError(domain: "TikiDownload", code: 40, userInfo: [NSLocalizedDescriptionKey: L10n.t("Espera a que termine el ensamblado.", "Wait for assembly to finish.")]) }
         // Keep the security-scoped grant alive for as long as this destination is selected.
         let didStartAccess = url.startAccessingSecurityScopedResource()
 
@@ -181,7 +225,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else {
                 throw NSError(domain: "TikiDownload", code: 21,
-                              userInfo: [NSLocalizedDescriptionKey: "La ubicación seleccionada no es una carpeta."])
+                              userInfo: [NSLocalizedDescriptionKey: L10n.t("La ubicación seleccionada no es una carpeta.", "The selected location is not a folder.")])
             }
 
             // Verify that the app can actually write to the selected folder.
@@ -201,7 +245,7 @@ final class DownloadManager: NSObject, ObservableObject {
             destinationDisplayName = url.lastPathComponent
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             refreshCacheSize()
-            lastMessage = "Carpeta de descargas establecida: \(url.lastPathComponent)"
+            lastMessage = L10n.t("Carpeta de descargas establecida: \(url.lastPathComponent)", "Download folder set: \(url.lastPathComponent)")
         } catch {
             if didStartAccess { url.stopAccessingSecurityScopedResource() }
             throw error
@@ -258,7 +302,7 @@ final class DownloadManager: NSObject, ObservableObject {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             destinationDisplayName = "Downloads"
         } catch {
-            lastMessage = "No se pudo crear la carpeta Downloads: \(error.localizedDescription)"
+            lastMessage = L10n.t("No se pudo crear la carpeta Downloads: \(error.localizedDescription)", "Could not create the Downloads folder: \(error.localizedDescription)")
         }
     }
 
@@ -322,7 +366,7 @@ final class DownloadManager: NSObject, ObservableObject {
         var lines: [String] = []
         recoveryReadyIDs = []
         for root in [downloadsDirectory, support] {
-            lines.append("Carpeta: \(root.path)")
+            lines.append(L10n.t("Carpeta: \(root.path)", "Folder: \(root.path)"))
             if let entries = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
                 for case let file as URL in entries {
                     guard let v = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true else { continue }
@@ -338,7 +382,7 @@ final class DownloadManager: NSObject, ObservableObject {
             let ready = !parts.isEmpty
             if ready { recoveryReadyIDs.append(item.id) }
             let expectedParts = record?.count ?? 0
-            lines.append("\(item.fileName) | \(item.id) | segmentos completos recuperables: \(parts.count)/\(expectedParts) | identidad ETag registrada: \(record != nil ? "sí" : "no")")
+            lines.append(L10n.t("\(item.fileName) | \(item.id) | segmentos completos recuperables: \(parts.count)/\(expectedParts) | identidad ETag registrada: \(record != nil ? "sí" : "no")", "\(item.fileName) | \(item.id) | recoverable complete segments: \(parts.count)/\(expectedParts) | ETag identity recorded: \(record != nil ? "yes" : "no")"))
         }
         recoveryReport = lines.joined(separator: "\n")
         refreshCacheSize()
@@ -347,11 +391,11 @@ final class DownloadManager: NSObject, ObservableObject {
     func recoverFromDisk(_ id: UUID) {
         guard taskInfo.isEmpty, preparing.isEmpty, activeCount == 0,
               !items.contains(where: { $0.state == .verifying }) else {
-            lastMessage = "Espera a que terminen o se pausen las otras tareas antes de recuperar."
+            lastMessage = L10n.t("Espera a que terminen o se pausen las otras tareas antes de recuperar.", "Wait for the other tasks to finish or pause before recovering.")
             return
         }
         guard recoverCompleteSegments(id) else {
-            lastMessage = "No hay segmentos completos verificables. Se conservan los archivos existentes."
+            lastMessage = L10n.t("No hay segmentos completos verificables. Se conservan los archivos existentes.", "There are no verifiable complete segments. Existing files are kept.")
             return
         }
         scanRecovery()
@@ -365,7 +409,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Se bloquea mientras haya transferencias activas para no borrar archivos en uso.
     func clearCache() {
         guard activeCount == 0, preparing.isEmpty, taskInfo.isEmpty, !items.contains(where: { $0.state == .verifying || (($0.state == .paused || $0.state == .failed) && $0.receivedBytes > 0) }) else {
-            lastMessage = "Pausa o termina las descargas antes de limpiar la caché."
+            lastMessage = L10n.t("Pausa o termina las descargas antes de limpiar la caché.", "Pause or finish downloads before clearing the cache.")
             return
         }
         let fm = FileManager.default
@@ -376,32 +420,27 @@ final class DownloadManager: NSObject, ObservableObject {
                 try fm.removeItem(at: incoming)
                 try fm.createDirectory(at: incoming, withIntermediateDirectories: true)
             }
-            if let files = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: []) {
-                for url in files where url.lastPathComponent.hasPrefix(".") && url.lastPathComponent.contains(".part") {
-                    try? fm.removeItem(at: url)
-                }
-            }
-            // Borra segmentos temporales asociados a elementos fallidos/pausados,
+            // Solo segmentos de completadas; pausadas/fallidas se conservan siempre.
             // pero conserva todos los archivos finales y el historial.
-            for item in items where item.state != .downloading && item.state != .verifying {
+            for item in items where item.state == .completed {
                 cleanSegments(item.id)
             }
             refreshCacheSize()
-            lastMessage = "Caché limpiada. Tus archivos descargados y el historial se conservaron."
+            lastMessage = L10n.t("Caché limpiada. Tus archivos descargados y el historial se conservaron.", "Cache cleared. Your downloaded files and history were kept.")
         } catch {
             refreshCacheSize()
-            lastMessage = "No se pudo limpiar toda la caché: \(error.localizedDescription)"
+            lastMessage = L10n.t("No se pudo limpiar toda la caché: \(error.localizedDescription)", "Could not clear the whole cache: \(error.localizedDescription)")
         }
     }
 
     var connectionModeLabel: String {
         switch connectionMode {
-        case "1": return "1 hilo"
-        case "2": return "2 hilos"
-        case "4": return "4 hilos"
-        case "8": return "8 hilos"
-        case "16": return "16 hilos"
-        default: return "Automático"
+        case "1": return L10n.t("1 hilo", "1 thread")
+        case "2": return L10n.t("2 hilos", "2 threads")
+        case "4": return L10n.t("4 hilos", "4 threads")
+        case "8": return L10n.t("8 hilos", "8 threads")
+        case "16": return L10n.t("16 hilos", "16 threads")
+        default: return L10n.t("Automático", "Automatic")
         }
     }
 
@@ -486,18 +525,18 @@ final class DownloadManager: NSObject, ObservableObject {
         // Do not send a new banner for every retry. Keep the existing Live Activity
         // and update its status so the user sees one persistent download surface.
         if #available(iOS 16.2, *) {
-            updateLiveActivity(for: id, status: "Servidor ocupado · reintentando en \\(formattedDuration(seconds))")
+            updateLiveActivity(for: id, status: L10n.t("Servidor ocupado · reintentando en \(formattedDuration(seconds))", "Server busy · retrying in \(formattedDuration(seconds))"))
         }
     }
 
     private func postCompletionNotification(for id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         if #available(iOS 16.2, *) {
-            endLiveActivity(for: id, finalStatus: "Descarga completada y verificada")
+            endLiveActivity(for: id, finalStatus: L10n.t("Descarga completada y verificada", "Download completed and verified"))
         }
         let content = UNMutableNotificationContent()
-        content.title = "Descarga completada"
-        content.body = "\(item.fileName) · \(formattedBytes(item.receivedBytes)) · Verificada"
+        content.title = L10n.t("Descarga completada", "Download completed")
+        content.body = L10n.t("\(item.fileName) · \(formattedBytes(item.receivedBytes)) · Verificada", "\(item.fileName) · \(formattedBytes(item.receivedBytes)) · Verified")
         content.sound = .default
         content.threadIdentifier = "TikiDownload"
         content.userInfo = ["downloadID": id.uuidString]
@@ -524,7 +563,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func addDownload() {
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
-            lastMessage = "Escribe una URL HTTP o HTTPS válida."
+            lastMessage = L10n.t("Escribe una URL HTTP o HTTPS válida.", "Enter a valid HTTP or HTTPS URL.")
             return
         }
         urlText = ""
@@ -544,17 +583,17 @@ final class DownloadManager: NSObject, ObservableObject {
 
     @available(iOS 16.2, *)
     private func startLiveActivity(for item: DownloadItem) {
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { lastMessage = "Live Activities desactivadas en iOS."; return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { lastMessage = L10n.t("Live Activities desactivadas en iOS.", "Live Activities are turned off in iOS."); return }
         let stableID = item.id.uuidString
         if let existing = Activity<TikiDownloadAttributes>.activities.first(where: { $0.attributes.downloadID == stableID }) {
             liveActivities[item.id] = existing
-            updateLiveActivity(for: item.id, status: "Descargando")
+            updateLiveActivity(for: item.id, status: L10n.t("Descargando", "Downloading"))
             return
         }
         let attributes = TikiDownloadAttributes(fileName: item.fileName, downloadID: stableID)
         let state = TikiDownloadAttributes.ContentState(
             progress: 0, receivedBytes: 0, expectedBytes: item.expectedBytes ?? 0,
-            speedBytesPerSecond: 0, etaSeconds: 0, threads: 1, status: "Preparando descarga"
+            speedBytesPerSecond: 0, etaSeconds: 0, threads: 1, status: L10n.t("Preparando descarga", "Preparing download")
         )
         do {
             let activity = try Activity.request(
@@ -588,7 +627,7 @@ final class DownloadManager: NSObject, ObservableObject {
             speedBytesPerSecond: item.speedBytesPerSecond ?? 0,
             etaSeconds: item.estimatedSecondsRemaining ?? 0,
             threads: max(1, activeThreadsByID[id] ?? 1),
-            status: status ?? (item.state == .verifying ? "Verificando archivo" : "Descargando")
+            status: status ?? (item.state == .verifying ? L10n.t("Verificando archivo", "Verifying file") : L10n.t("Descargando", "Downloading"))
         )
         Task {
             await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(30)))
@@ -613,10 +652,28 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    func addDownload(url: URL, cookies: [HTTPCookie] = [], referer: String? = nil, userAgent: String? = nil) {
+    func addDownload(url: URL, cookies: [HTTPCookie] = [], referer: String? = nil, userAgent: String? = nil, allowDuplicate: Bool = false) {
         requestDownloadNotificationPermission()
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
-            lastMessage = "El enlace de descarga no es HTTP/HTTPS válido."
+            lastMessage = L10n.t("El enlace de descarga no es HTTP/HTTPS válido.", "The download link is not valid HTTP/HTTPS.")
+            return
+        }
+        // Chequeo previo de espacio (2.5.11): si ya no cabe ni la reserva,
+        // no se encola. El tamaño exacto se bloquea en prepareDownload cuando
+        // el servidor lo informa, antes de bajar el primer byte.
+        if StorageGuard.insufficient(downloadsDirectory) {
+            let free = StorageGuard.free(downloadsDirectory).map { StorageGuard.format($0) } ?? L10n.t("desconocido", "unknown")
+            lastMessage = L10n.t("Espacio insuficiente: quedan \(free) libres y se reserva \(StorageGuard.format(StorageGuard.reserve)) para que iOS no se ahogue. Libera espacio y vuelve a intentar. No se encoló nada.", "Not enough storage: \(free) free and \(StorageGuard.format(StorageGuard.reserve)) is reserved so iOS does not choke. Free up space and try again. Nothing was queued.")
+            return
+        }
+        // Detector de duplicados (2.5.11): misma URL, o mismo nombre que una
+        // descarga ya conocida. Confirmar agrega de todos modos; cancelar no
+        // toca la descarga existente.
+        if !allowDuplicate, let reason = duplicateReason(for: url) {
+            pendingDuplicateAction = { [weak self] in
+                self?.addDownload(url: url, cookies: cookies, referer: referer, userAgent: userAgent, allowDuplicate: true)
+            }
+            duplicatePrompt = DuplicatePrompt(message: reason)
             return
         }
         var item = DownloadItem(url: url)
@@ -635,10 +692,106 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         if let userAgent, !userAgent.isEmpty { headers["User-Agent"] = userAgent }
         requestHeadersByID[item.id] = headers
+        if allowDuplicate { allowDuplicateIDs.insert(item.id) }
         items.insert(item, at: 0)
         if #available(iOS 16.2, *) { startLiveActivity(for: item) }
         saveItems()
         prepareDownload(item.id)
+    }
+
+
+    // MARK: - Duplicados y espacio previo (2.5.11, solo chequeos, sin motor)
+
+    private func normalizedURLString(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url.absoluteString }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        components.fragment = nil
+        return components.string ?? url.absoluteString
+    }
+
+    /// Motivo de duplicado al agregar: misma URL o mismo nombre de archivo.
+    private func duplicateReason(for url: URL) -> String? {
+        let candidateName = (url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent).lowercased()
+        for existing in items {
+            if normalizedURLString(existing.sourceURL) == normalizedURLString(url) {
+                return L10n.t("Ya tienes esta descarga: \(existing.fileName) (\(stateLabel(existing.state))). ¿Descargarla de todos modos?", "You already have this download: \(existing.fileName) (\(stateLabel(existing.state))). Download it anyway?")
+            }
+            if !candidateName.isEmpty, candidateName != "/",
+               existing.fileName.lowercased() == candidateName {
+                let size = existing.expectedBytes.map { L10n.t(" de \(StorageGuard.format($0))", " (\(StorageGuard.format($0)))") } ?? ""
+                return L10n.t("Ya tienes un archivo con el mismo nombre: \(existing.fileName)\(size) (\(stateLabel(existing.state))). ¿Descargarlo de todos modos?", "You already have a file with the same name: \(existing.fileName)\(size) (\(stateLabel(existing.state))). Download it anyway?")
+            }
+        }
+        return nil
+    }
+
+    private func stateLabel(_ state: DownloadItem.State) -> String {
+        switch state {
+        case .completed: return L10n.t("completada", "completed")
+        case .downloading: return L10n.t("descargando", "downloading")
+        case .paused: return L10n.t("pausada", "paused")
+        case .queued: return L10n.t("en espera", "queued")
+        case .verifying: return L10n.t("verificando", "verifying")
+        case .failed: return L10n.t("con error", "failed")
+        }
+    }
+
+    func confirmDuplicateDownload() {
+        let action = pendingDuplicateAction
+        pendingDuplicateAction = nil
+        duplicatePrompt = nil
+        action?()
+    }
+
+    func cancelDuplicateDownload() {
+        pendingDuplicateAction = nil
+        duplicatePrompt = nil
+    }
+
+    /// Chequeos previos al primer byte de una descarga NUEVA (sin avance y sin
+    /// segmentos guardados): espacio con tamaño ya conocido y duplicado por
+    /// nombre+tamaño exactos. Devuelve true si debe detenerse antes de bajar.
+    /// Una descarga viva o con recuperación nunca entra aquí.
+    private func preflightBlock(_ id: UUID, total: Int64, fileName: String) -> Bool {
+        guard let item = items.first(where: { $0.id == id }),
+              item.receivedBytes == 0, recoveryRecord(id) == nil else { return false }
+
+        if total > 0 {
+            // Lo que falta de otras descargas conocidas también ocupará espacio.
+            let othersRemaining = items
+                .filter { $0.id != id && $0.state != .completed }
+                .reduce(Int64(0)) { $0 + max(0, ($1.expectedBytes ?? 0) - $1.receivedBytes) }
+            let needed = total + othersRemaining
+            if StorageGuard.insufficient(downloadsDirectory, extra: needed) {
+                let free = StorageGuard.free(downloadsDirectory).map { StorageGuard.format($0) } ?? L10n.t("desconocido", "unknown")
+                pausePreserving(id, message: L10n.t("Espacio insuficiente: este archivo pesa \(StorageGuard.format(total)) y quedan \(free) libres (se reserva \(StorageGuard.format(StorageGuard.reserve))). Libera espacio y reanuda; no se bajó nada y no se borró nada.", "Not enough storage: this file is \(StorageGuard.format(total)) and \(free) is free (\(StorageGuard.format(StorageGuard.reserve)) is reserved). Free up space and resume; nothing was downloaded and nothing was deleted."))
+                return true
+            }
+        }
+
+        if !allowDuplicateIDs.contains(id), total > 0,
+           let existing = items.first(where: {
+               $0.id != id && $0.fileName.lowercased() == fileName.lowercased()
+                   && $0.expectedBytes == total
+           }) {
+            pendingDuplicateAction = { [weak self] in
+                guard let self else { return }
+                self.allowDuplicateIDs.insert(id)
+                if let index = self.items.firstIndex(where: { $0.id == id }) {
+                    self.items[index].state = .queued
+                    self.items[index].errorMessage = nil
+                    self.saveItems()
+                }
+                self.prepareDownload(id)
+            }
+            pausePreserving(id, message: L10n.t("Posible duplicado: mismo nombre y tamaño que una descarga existente. Esperando tu confirmación; no se bajó ni se borró nada.", "Possible duplicate: same name and size as an existing download. Waiting for your confirmation; nothing was downloaded or deleted."))
+            lastMessage = nil // manda la alerta de duplicado, no la de aviso
+            duplicatePrompt = DuplicatePrompt(
+                message: L10n.t("Ya tienes \(existing.fileName) de \(StorageGuard.format(total)) (\(stateLabel(existing.state))). Esta descarga es el mismo nombre y tamaño. ¿Descargarla de todos modos? Si cancelas, queda pausada sin bajar nada.", "You already have \(existing.fileName) at \(StorageGuard.format(total)) (\(stateLabel(existing.state))). This download has the same name and size. Download it anyway? If you cancel, it stays paused without downloading anything."))
+            return true
+        }
+        return false
     }
 
     private func safeFileName(_ raw: String) -> String {
@@ -733,22 +886,19 @@ final class DownloadManager: NSObject, ObservableObject {
         if let index = items.firstIndex(where: { $0.id == id }) {
             // Una transferencia monohilo nueva comienza desde cero; no se falsea el progreso.
             // Los segmentos paralelos completados se conservan en disco durante la espera.
-            if recoveryRecord(id) == nil {
-                items[index].receivedBytes = 0
-                items[index].progress = 0
-            }
             items[index].speedBytesPerSecond = 0
             items[index].estimatedSecondsRemaining = nil
             items[index].state = .queued
             let nextThreads = requestedThreadCount(for: max(items[index].expectedBytes ?? 0, 0), downloadID: id)
-            items[index].errorMessage = "\(networkError ? "Conexión interrumpida" : "Servidor ocupado (HTTP 429)"). Reintentando con hasta \(nextThreads) conexiones…"
-            if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: "Servidor ocupado · reintentando") }
+            let retryReason = networkError ? L10n.t("Conexión interrumpida", "Connection interrupted") : L10n.t("Servidor ocupado (HTTP 429)", "Server busy (HTTP 429)")
+            items[index].errorMessage = L10n.t("\(retryReason). Reintentando con hasta \(nextThreads) conexiones…", "\(retryReason). Retrying with up to \(nextThreads) connections…")
+            if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: L10n.t("Servidor ocupado · reintentando", "Server busy · retrying")) }
         }
         if !networkError && attempt >= 5 {
             retryScheduled.remove(id)
             if let index = items.firstIndex(where: { $0.id == id }) {
                 items[index].state = .failed
-                items[index].errorMessage = "HTTP 429 incluso con un hilo. El servidor limita las solicitudes. Reanuda cuando esté disponible."
+                items[index].errorMessage = L10n.t("HTTP 429 incluso con un hilo. El servidor limita las solicitudes. Reanuda cuando esté disponible.", "HTTP 429 even with a single thread. The server is rate-limiting requests. Resume when it is available.")
             }
             saveItems()
             return
@@ -758,7 +908,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let serverDelay = retryAfterSeconds(response) ?? 0
         let delay = max(serverDelay, exponential)
         let waitSeconds = max(0, Int(ceil(min(delay, Double(Int32.max)))))
-        let retryLabel = networkError ? "Conexión interrumpida" : "Servidor ocupado (HTTP 429)"
+        let retryLabel = networkError ? L10n.t("Conexión interrumpida", "Connection interrupted") : L10n.t("Servidor ocupado (HTTP 429)", "Server busy (HTTP 429)")
         // No repeated retry notifications.
 
         Task { @MainActor [weak self] in
@@ -769,14 +919,14 @@ final class DownloadManager: NSObject, ObservableObject {
                     return
                 }
                 if let index = self.items.firstIndex(where: { $0.id == id }) {
-                    self.items[index].errorMessage = "\(retryLabel). Reintentando en \(remaining) s…"
+                    self.items[index].errorMessage = L10n.t("\(retryLabel). Reintentando en \(remaining) s…", "\(retryLabel). Retrying in \(remaining) s…")
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             self.retryScheduled.remove(id)
             guard self.items.contains(where: { $0.id == id && $0.state == .queued }) else { return }
             if let index = self.items.firstIndex(where: { $0.id == id }) {
-                self.items[index].errorMessage = "Reevaluando conexiones disponibles…"
+                self.items[index].errorMessage = L10n.t("Reevaluando conexiones disponibles…", "Re-evaluating available connections…")
             }
             self.preparing.remove(id)
             self.prepareDownload(id)
@@ -818,6 +968,11 @@ final class DownloadManager: NSObject, ObservableObject {
                     return
                 }
 
+                if let record = self.recoveryRecord(id),
+                   !(validHead && length == record.total && self.acceptsRangesForRecovery(http, length: length)) {
+                    self.pausePreserving(id, message: L10n.t("No se pudo verificar el archivo guardado con el servidor. Segmentos y progreso conservados; reanuda para reintentar.", "The saved file could not be verified with the server. Segments and progress are kept; resume to retry."))
+                    return
+                }
                 if self.rangeFallbackIDs.contains(id) {
                     self.expectedByID[id] = length > 0 ? length : nil
                     self.startSingle(id)
@@ -825,7 +980,21 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
 
                 self.validators[id] = nil
-                if validHead, let tag = http?.value(forHTTPHeaderField: "ETag"), tag.hasPrefix("\""), tag.hasSuffix("\"") { self.validators[id] = tag }
+                self.validatorHeaders[id] = nil
+                if validHead {
+                    if let tag = http?.value(forHTTPHeaderField: "ETag"),
+                       tag.hasPrefix("\""), tag.hasSuffix("\""), !tag.hasPrefix("W/") {
+                        self.validators[id] = tag
+                        self.validatorHeaders[id] = "ETag"
+                    } else if let modified = http?.value(forHTTPHeaderField: "Last-Modified"),
+                              !modified.isEmpty {
+                        // If-Range accepts an HTTP-date when no strong ETag exists.
+                        // This lets completed chunks survive app/OS restarts on hosts
+                        // that expose Last-Modified but omit ETag.
+                        self.validators[id] = modified
+                        self.validatorHeaders[id] = "Last-Modified"
+                    }
+                }
                 if validHead && length > 0 {
                     self.expectedByID[id] = length
                     if let itemIndex = self.items.firstIndex(where: { $0.id == id }) {
@@ -840,14 +1009,26 @@ final class DownloadManager: NSObject, ObservableObject {
                     }
                 }
 
+                // Chequeos previos 2.5.11 (espacio con tamaño conocido y
+                // duplicado nombre+tamaño) solo para descargas nuevas.
+                if validHead, length > 0,
+                   let current = self.items.first(where: { $0.id == id }),
+                   self.preflightBlock(id, total: length, fileName: current.fileName) {
+                    return
+                }
+
                 // Automático escala según el tamaño; el servidor sigue teniendo la última palabra.
-                if acceptsRanges, length > 3 {
+                // Parallel ranges are only recoverable across process restarts when
+                // the origin supplies a stable validator. Without one, use a single
+                // background URLSession task instead of creating unidentifiable parts.
+                if acceptsRanges, length > 3, self.validators[id] != nil {
                     let desired = self.requestedThreadCount(for: length, downloadID: id)
                     var threads = Int(TDHTTPPartitionCount(length, Int32(desired), self.connectionMode == "auto"))
                     // Preserve the existing partition layout when verified parts can be reused.
                     if let record = self.recoveryRecord(id),
                        record.count > 1, record.count <= 128,
                        record.total == length, record.etag == self.validators[id],
+                       record.validatorHeader == (self.validatorHeaders[id] ?? "ETag"),
                        let item = self.items.first(where: { $0.id == id }),
                        record.url == item.sourceURL.absoluteString {
                         threads = record.count
@@ -862,59 +1043,42 @@ final class DownloadManager: NSObject, ObservableObject {
         }.resume()
     }
 
+    private func acceptsRangesForRecovery(_ http: HTTPURLResponse?, length: Int64) -> Bool {
+        length > 0 && http?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true
+    }
+    private func pausePreserving(_ id: UUID, message: String) {
+        let ids = taskInfo.filter { $0.value.itemID == id }.map(\.key)
+        session.getAllTasks { tasks in tasks.filter { ids.contains($0.taskIdentifier) }.forEach { $0.cancel() } }
+        ids.forEach { taskInfo[$0] = nil }
+        activeThreadsByID[id] = 0
+        if let i = items.firstIndex(where: { $0.id == id }) {
+            items[i].state = .paused
+            items[i].errorMessage = message
+            items[i].speedBytesPerSecond = 0
+            items[i].estimatedSecondsRemaining = nil
+            lastMessage = message
+        }
+        saveItems()
+    }
     /// Switch to one stream when the origin/CDN does not honor byte ranges.
     /// Parallel chunks are discarded because their byte offsets cannot be trusted.
     private func fallbackToSingle(_ id: UUID, reason: String) {
-        guard !rangeFallbackInProgress.contains(id),
-              items.contains(where: { $0.id == id }) else { return }
-        rangeFallbackInProgress.insert(id)
-        rangeFallbackIDs.insert(id)
-
-        let taskIDs = taskInfo.filter { $0.value.itemID == id }.map(\.key)
-        session.getAllTasks { [weak self] tasks in
-            tasks.filter { taskIDs.contains($0.taskIdentifier) }.forEach { $0.cancel() }
-        }
-        taskIDs.forEach { taskInfo[$0] = nil }
-        cleanSegments(id)
-        finishedSegments[id] = nil
-        completedSegmentBytesByID[id] = nil
-        pendingSegments[id] = nil
-        segmentRangesByID[id] = nil
-        expectedByID[id] = nil
-        segmentCountByID[id] = 1
-        activeThreadsByID[id] = 1
-        taskReceivedBytes[id] = [:]
-        progressSamples[id] = nil
-        speedWindows[id] = nil
-
-        if let index = items.firstIndex(where: { $0.id == id }) {
-            items[index].receivedBytes = 0
-            items[index].progress = 0
-            items[index].speedBytesPerSecond = 0
-            items[index].estimatedSecondsRemaining = nil
-            items[index].state = .queued
-            items[index].errorMessage = "El servidor no respetó los rangos (\(reason)). Cambiando a 1 hilo para evitar un archivo corrupto…"
-        }
-        saveItems()
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard self.items.contains(where: { $0.id == id && $0.state == .queued }) else {
-                self.rangeFallbackInProgress.remove(id)
-                return
-            }
-            self.rangeFallbackInProgress.remove(id)
-            self.startSingle(id)
-        }
+        guard items.contains(where: { $0.id == id }) else { return }
+        rangeFallbackInProgress.remove(id)
+        rangeFallbackIDs.remove(id)
+        pausePreserving(id, message: L10n.t("El servidor no respetó los rangos (\(reason)). Segmentos y progreso conservados sin borrar; reanuda para reintentar.", "The server did not honor the ranges (\(reason)). Segments and progress are kept without deleting; resume to retry."))
     }
 
     private func startSingle(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else {
             items[index].state = .paused
-            items[index].errorMessage = "Espacio bajo: libera espacio y reanuda. / Low storage: free space and resume."
+            items[index].errorMessage = L10n.t("Espacio bajo: libera espacio y reanuda.", "Low storage: free up space and resume.")
             saveItems()
+            return
+        }
+        if recoveryRecord(id) != nil {
+            pausePreserving(id, message: L10n.t("Hay segmentos guardados. No se reinició a 1 hilo; reanuda para continuarlos.", "There are saved segments. It was not restarted as a single thread; resume to continue them."))
             return
         }
         let item = items[index]
@@ -941,15 +1105,31 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else {
             items[index].state = .paused
-            items[index].errorMessage = "Espacio bajo: libera espacio y reanuda. / Low storage: free space and resume."
+            items[index].errorMessage = L10n.t("Espacio bajo: libera espacio y reanuda.", "Low storage: free up space and resume.")
             saveItems()
             return
         }
         let previous = recoveryRecord(id)
         let tag = validators[id]
-        let reusable = tag != nil && previous?.etag == tag && previous?.total == total && previous?.count == count && previous?.url == items[index].sourceURL.absoluteString
-        if !reusable { cleanSegments(id) }
-        if let tag, let data = try? JSONEncoder().encode(RecoveryRecord(etag: tag, total: total, count: count, url: items[index].sourceURL.absoluteString)) {
+        let validatorHeader = validatorHeaders[id] ?? "ETag"
+        var count = count
+        if let previous {
+            guard previous.total == total, previous.url == items[index].sourceURL.absoluteString,
+                  previous.count > 1, previous.count <= 128 else {
+                pausePreserving(id, message: L10n.t("La descarga guardada no coincide con el servidor. Segmentos conservados sin borrar.", "The saved download does not match the server. Segments are kept without deleting."))
+                return
+            }
+            count = previous.count
+            guard tag != nil, previous.etag == tag, previous.validatorHeader == validatorHeader else {
+                pausePreserving(id, message: L10n.t("El validador del servidor cambió. Segmentos y progreso conservados sin borrar; reanuda para reintentar.", "The server validator changed. Segments and progress are kept without deleting; resume to retry."))
+                return
+            }
+        }
+        let reusable = previous != nil
+        if let tag, let data = try? JSONEncoder().encode(RecoveryRecord(
+            etag: tag, validatorHeader: validatorHeader, total: total,
+            count: count, url: items[index].sourceURL.absoluteString
+        )) {
             try? data.write(to: recoveryURL(id), options: .atomic)
         }
         expectedByID[id] = total
@@ -1014,7 +1194,12 @@ final class DownloadManager: NSObject, ObservableObject {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             for (field, value) in requestHeadersByID[id] ?? [:] { request.setValue(value, forHTTPHeaderField: field) }
             request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-            if let tag = validators[id] { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+            // If-Range is the HTTP conditional validator for byte-range requests.
+            // Sending the value as an `ETag` request header is not equivalent and
+            // also made background-task restoration reject otherwise valid tasks.
+            if let tag = validators[id] {
+                request.setValue(tag, forHTTPHeaderField: "If-Range")
+            }
             request.timeoutInterval = 60 * 60
             let task = session.downloadTask(with: request)
             task.taskDescription = "\(id.uuidString):\(segment):\(ranges.count)"
@@ -1061,7 +1246,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if failures >= 10 && status != 429 {
             if let index = items.firstIndex(where: { $0.id == id }) {
                 items[index].state = .paused
-                items[index].errorMessage = "Segmento \(info.segment + 1): varios fallos de red (HTTP \(status)). Se conservaron los segmentos completos; puedes reanudar."
+                items[index].errorMessage = L10n.t("Segmento \(info.segment + 1): varios fallos de red (HTTP \(status)). Se conservaron los segmentos completos; puedes reanudar.", "Segment \(info.segment + 1): repeated network failures (HTTP \(status)). Complete segments were kept; you can resume.")
             }
             let remainingIDs = taskInfo.filter { $0.value.itemID == id }.map(\.key)
             session.getAllTasks { tasks in
@@ -1108,6 +1293,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
 
         validators[id] = record.etag
+        validatorHeaders[id] = record.validatorHeader
         expectedByID[id] = record.total
         segmentCountByID[id] = record.count
         segmentRangesByID[id] = ranges
@@ -1126,8 +1312,8 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].state = .downloading
         items[index].expectedBytes = record.total
         items[index].errorMessage = parts.count == record.count
-            ? "Segmentos verificados; preparando ensamblado."
-            : "Recuperados \(parts.count) de \(record.count) segmentos; continuando los pendientes."
+            ? L10n.t("Segmentos verificados; preparando ensamblado.", "Segments verified; preparing assembly.")
+            : L10n.t("Recuperados \(parts.count) de \(record.count) segmentos; continuando los pendientes.", "Recovered \(parts.count) of \(record.count) segments; continuing the pending ones.")
 
         let maximum = requestedThreadCount(for: record.total, downloadID: id)
         initializeSmartHTTP(id, maximum: maximum)
@@ -1152,7 +1338,7 @@ final class DownloadManager: NSObject, ObservableObject {
         for id in items.filter({ $0.state == .downloading && !pauseTransition.contains($0.id) }).map(\.id) {
             pause(id)
             if let i=items.firstIndex(where:{$0.id==id}),items[i].state == .paused {
-                items[i].errorMessage="Espacio bajo: descarga pausada. Libera espacio y reanuda. / Low storage: paused."
+                items[i].errorMessage=L10n.t("Espacio bajo: descarga pausada. Libera espacio y reanuda.", "Low storage: download paused. Free up space and resume.")
             }
         }
         saveItems()
@@ -1165,23 +1351,30 @@ final class DownloadManager: NSObject, ObservableObject {
     }
     func begin(_ id: UUID) { prepareDownload(id) }
     func resume(_ id: UUID) {
-        guard !restoringTasks else { lastMessage = "Restaurando conexiones de iOS. Intenta en unos segundos."; return }
-        guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else { lastMessage="Libera espacio antes de reanudar. / Free storage before resuming."; return }
+        guard !restoringTasks else { lastMessage = L10n.t("Restaurando conexiones de iOS. Intenta en unos segundos.", "Restoring iOS connections. Try again in a few seconds."); return }
+        guard !StorageGuard.insufficient(localStorageURL), !StorageGuard.insufficient(downloadsDirectory) else { lastMessage=L10n.t("Libera espacio antes de reanudar.", "Free up space before resuming."); return }
         guard !assembling.contains(id) else { return }
         guard let index = items.firstIndex(where: { $0.id == id }), !pauseTransition.contains(id) else { return }
-        guard !retryScheduled.contains(id) else { lastMessage = "Espera el tiempo de reintento del servidor."; return }
+        guard !retryScheduled.contains(id) else { lastMessage = L10n.t("Espera el tiempo de reintento del servidor.", "Wait for the server retry time."); return }
         let ids = Set(taskInfo.filter { $0.value.itemID == id }.map(\.key))
         if ids.isEmpty {
             if recoverCompleteSegments(id) { return }
             if FileManager.default.fileExists(atPath: progressiveURL(id).path) {
-                lastMessage = "Ensamblado recuperable incompleto: se conservan los archivos."
+                lastMessage = L10n.t("Ensamblado recuperable incompleto: se conservan los archivos.", "Recoverable assembly incomplete: files are kept.")
                 return
             }
             if items[index].receivedBytes > 0 && recoveryRecord(id) == nil {
-                items[index].errorMessage = "No hay tareas recuperables. Se conserva el progreso registrado; elimina la descarga solo si deseas reiniciar."
+                let prefix = ".\(id.uuidString).part"
+                let orphans = ((try? FileManager.default.contentsOfDirectory(at: downloadsDirectory, includingPropertiesForKeys: nil)) ?? [])
+                    .contains { $0.lastPathComponent.hasPrefix(prefix) }
+                if orphans {
+                    items[index].errorMessage = L10n.t("Hay segmentos sin manifiesto. Se conservan sin borrar; no se preparó encima.", "There are segments without a manifest. They are kept without deleting; nothing was prepared over them.")
+                    lastMessage = items[index].errorMessage
+                    saveItems()
+                    return
+                }
+                items[index].errorMessage = L10n.t("El avance anterior no tenía segmentos en disco; se prepara de nuevo sin borrar archivos.", "The previous progress had no segments on disk; it will be prepared again without deleting files.")
                 lastMessage = items[index].errorMessage
-                saveItems()
-                return
             }
             items[index].state = .queued
             rateLimitRetries[id] = nil
@@ -1196,9 +1389,12 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
                 let matching = tasks.filter { ids.contains($0.taskIdentifier) && ($0.state == .suspended || $0.state == .running) }
                 guard matching.count == ids.count else {
-                    self.items[i].errorMessage = "No se pudieron recuperar todas las conexiones. No se reiniciará automáticamente."
-                    self.lastMessage = self.items[i].errorMessage
-                    self.saveItems()
+                    matching.forEach { $0.cancel() }
+                    ids.forEach { self.taskInfo[$0] = nil }
+                    if self.recoverCompleteSegments(id) { return }
+                    self.items[i].state = .queued
+                    self.items[i].errorMessage = L10n.t("Conexiones anteriores no recuperables; se prepara conservando segmentos.", "Previous connections are not recoverable; preparing again while keeping segments.")
+                    self.prepareDownload(id)
                     return
                 }
                 self.items[i].state = .downloading
@@ -1210,7 +1406,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 for task in matching where task.state == .suspended { task.resume() }
                 self.scheduleRanges(id)
                 self.saveItems()
-                if #available(iOS 16.2, *) { self.updateLiveActivity(for: id, status: "Descargando") }
+                if #available(iOS 16.2, *) { self.updateLiveActivity(for: id, status: L10n.t("Descargando", "Downloading")) }
             }
         }
     }
@@ -1226,7 +1422,7 @@ final class DownloadManager: NSObject, ObservableObject {
         progressSamples[id] = nil
         speedWindows[id] = nil
         saveItems()
-        if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: "En pausa") }
+        if #available(iOS 16.2, *) { updateLiveActivity(for: id, status: L10n.t("En pausa", "Paused")) }
         guard !ids.isEmpty else { return }
         pauseTransition.insert(id)
         session.getAllTasks { [weak self] tasks in
@@ -1335,7 +1531,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         var updated = items[index]
         let expected = expectedByID[id] ?? updated.expectedBytes
-        let monotonicBytes = aggregate
+        let monotonicBytes = max(aggregate, min(expectedByID[id] ?? updated.expectedBytes ?? aggregate, updated.receivedBytes))
         updated.receivedBytes = expected.map { min($0, monotonicBytes) } ?? monotonicBytes
 
         if let expected, expected > 0 {
@@ -1388,25 +1584,39 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let self else { return }
                 defer { self.restoringTasks = false }
                 for task in tasks {
-                    guard let request = task.originalRequest, let url = request.url else { continue }
+                    // Background URLSession may expose a redirected currentRequest;
+                    // taskDescription is our stable identity and must be preferred.
+                    let request = task.originalRequest ?? task.currentRequest
+                    let requestURL = request?.url
                     let fields = (task.taskDescription ?? "").split(separator: ":")
-                    let candidates = self.items.filter { $0.sourceURL == url && [.paused, .downloading, .queued].contains($0.state) }
-                    let item = fields.count == 3 ? self.items.first(where: { $0.id.uuidString == String(fields[0]) }) : (candidates.count == 1 ? candidates.first : nil)
+                    let describedID = fields.count == 3 ? UUID(uuidString: String(fields[0])) : nil
+                    let describedItem = describedID.flatMap { id in self.items.first(where: { $0.id == id }) }
+                    let candidates = self.items.filter {
+                        [.paused, .downloading, .queued].contains($0.state) &&
+                        (requestURL == nil || $0.sourceURL == requestURL)
+                    }
+                    let item = describedItem ?? (candidates.count == 1 ? candidates.first : nil)
                     guard let item, [.paused, .downloading, .queued].contains(item.state) else { continue }
                     let id = item.id
                     var segment = 0
-                    if let header = request.value(forHTTPHeaderField: "Range") {
-                        guard let record = self.recoveryRecord(id), record.count > 1, record.count <= 128, record.total > 0, record.url == url.absoluteString else { continue }
+                    if let header = request?.value(forHTTPHeaderField: "Range") {
+                        guard let record = self.recoveryRecord(id), record.count > 1, record.count <= 128, record.total > 0, record.url == item.sourceURL.absoluteString else { continue }
                         let chunk = record.total / Int64(record.count)
                         guard chunk > 0 else { continue }
                         var ranges: [Int: (Int64, Int64)] = [:]
                         for n in 0..<record.count { ranges[n] = (Int64(n)*chunk, n == record.count-1 ? record.total-1 : Int64(n+1)*chunk-1) }
-                        guard let match = ranges.first(where: { header == "bytes=\($0.value.0)-\($0.value.1)" }), request.value(forHTTPHeaderField: "If-Range") == record.etag else { continue }
+                        // Accept legacy tasks created before the If-Range fix, where
+                        // the validator was incorrectly sent under its response name.
+                        let ifRange = request?.value(forHTTPHeaderField: "If-Range")
+                            ?? request?.value(forHTTPHeaderField: record.validatorHeader)
+                        guard let match = ranges.first(where: { header == "bytes=\($0.value.0)-\($0.value.1)" }),
+                              ifRange == record.etag else { continue }
                         segment = match.key
                         self.segmentRangesByID[id] = ranges
                         self.segmentCountByID[id] = record.count
                         self.expectedByID[id] = record.total
                         self.validators[id] = record.etag
+                        self.validatorHeaders[id] = record.validatorHeader
                         if self.smartHTTP[id] == nil {
                             self.initializeSmartHTTP(id, maximum: self.requestedThreadCount(for: record.total, downloadID: id))
                         }
@@ -1424,7 +1634,9 @@ final class DownloadManager: NSObject, ObservableObject {
                         self.segmentCountByID[id] = 1
                         self.expectedByID[id] = item.expectedBytes
                     }
-                    self.requestHeadersByID[id] = request.allHTTPHeaderFields?.filter { !["range", "if-range"].contains($0.key.lowercased()) }
+                    self.requestHeadersByID[id] = request?.allHTTPHeaderFields?.filter {
+                        !["range", "if-range", "etag", "last-modified"].contains($0.key.lowercased())
+                    }
                     self.taskInfo[task.taskIdentifier] = TaskInfo(itemID: id, segment: segment)
                     self.taskReceivedBytes[id, default: [:]][task.taskIdentifier] = max(0, task.countOfBytesReceived)
                     if item.state == .paused && task.state == .running { task.suspend() }
@@ -1470,7 +1682,7 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].errorMessage = reason
         saveItems()
         if #available(iOS 16.2, *) {
-            endLiveActivity(for: id, finalStatus: "Descarga fallida · revisa el motivo en TikiDownload")
+            endLiveActivity(for: id, finalStatus: L10n.t("Descarga fallida · revisa el motivo en TikiDownload", "Download failed · check the reason in TikiDownload"))
         }
         lastNotificationUpdate[id] = nil
         lastNotifiedPercent[id] = nil
@@ -1529,7 +1741,7 @@ final class DownloadManager: NSObject, ObservableObject {
         performance.sample(manager: self)
         items[itemIndex].state = .verifying
         items[itemIndex].localFileName = finalName
-        items[itemIndex].progress = 0
+        items[itemIndex].progress = 0.999
         items[itemIndex].speedBytesPerSecond = nil
         items[itemIndex].estimatedSecondsRemaining = nil
         saveItems()
@@ -1571,24 +1783,48 @@ final class DownloadManager: NSObject, ObservableObject {
                         let size = ((try fm.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value
                         guard size == length else { throw CocoaError(.fileReadCorruptFile) }
                         guard !StorageGuard.insufficient(destination.deletingLastPathComponent(), extra: length) else { throw CocoaError(.fileWriteOutOfSpace) }
-                        let input = try FileHandle(forReadingFrom: part)
-                        defer { try? input.close() }
-                        var copied: Int64 = 0
-                        while true {
-                            let data = try input.read(upToCount: 1024 * 1024) ?? Data()
-                            if data.isEmpty { break }
-                            try output.write(contentsOf: data)
-                            copied += Int64(data.count)
-                            written += Int64(data.count)
-                            let now = Date()
-                            if now.timeIntervalSince(last) >= 0.5 {
-                                last = now
-                                let done = written
-                                let speed = Double(done - initial) / max(0.1, now.timeIntervalSince(start))
-                                await self.reportAssembly(id, done: done, total: total, speed: speed)
+                        let base = written
+                        let reporter = RustAssemblyReporter { copied in
+                            let done = base + copied
+                            let speed = Double(done - initial) / max(0.1, Date().timeIntervalSince(start))
+                            Task { @MainActor in self.reportAssembly(id, done: done, total: total, speed: speed) }
+                        }
+                        let native = withExtendedLifetime(reporter) {
+                            part.path.withCString { src in
+                            assemblyURL.path.withCString { dst in
+                                td_rust_append(src, dst, UInt64(base), UInt64(length), rustAssemblyCallback,
+                                               Unmanaged.passUnretained(reporter).toOpaque())
+                            }
                             }
                         }
-                        guard copied == length else { throw CocoaError(.fileReadCorruptFile) }
+                        if native == 0 {
+                            written += length
+                            try output.seek(toOffset: UInt64(written))
+                        } else {
+                            // Never retry from a partially appended offset. Original part is intact.
+                            try output.truncate(atOffset: UInt64(base))
+                            try output.seek(toOffset: UInt64(base))
+                            guard !StorageGuard.insufficient(destination.deletingLastPathComponent(), extra: length) else { throw CocoaError(.fileWriteOutOfSpace) }
+                            let input = try FileHandle(forReadingFrom: part)
+                            defer { try? input.close() }
+                            var copied: Int64 = 0
+                            while true {
+                                let data = try input.read(upToCount: 1024 * 1024) ?? Data()
+                                if data.isEmpty { break }
+                                try output.write(contentsOf: data)
+                                copied += Int64(data.count)
+                                written += Int64(data.count)
+                                let now = Date()
+                                if now.timeIntervalSince(last) >= 0.5 {
+                                    last = now
+                                    let done = written
+                                    let speed = Double(done - initial) / max(0.1, now.timeIntervalSince(start))
+                                    await self.reportAssembly(id, done: done, total: total, speed: speed)
+                                }
+                            }
+                            guard copied == length else { throw CocoaError(.fileReadCorruptFile) }
+                            try output.synchronize()
+                        }
                         try output.synchronize()
                         try fm.removeItem(at: part)
                     }
@@ -1618,7 +1854,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     self.cleanSegments(id)
                 }
                 self.postCompletionNotification(for: id)
-                if #available(iOS 16.2, *) { self.endLiveActivity(for: id, finalStatus: "Descarga completada") }
+                if #available(iOS 16.2, *) { self.endLiveActivity(for: id, finalStatus: L10n.t("Descarga completada", "Download completed")) }
             } catch {
                 // Preserve committed prefix and remaining source parts for resume.
                 guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
@@ -1626,15 +1862,15 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.items[i].progress = 0.999
                 self.items[i].speedBytesPerSecond = nil
                 self.items[i].estimatedSecondsRemaining = nil
-                self.items[i].errorMessage = "Ensamblado interrumpido; segmentos conservados: \(error.localizedDescription)"
+                self.items[i].errorMessage = L10n.t("Ensamblado interrumpido; segmentos conservados: \(error.localizedDescription)", "Assembly interrupted; segments kept: \(error.localizedDescription)")
                 self.saveItems()
             }
         }
     }
 
     private func reportAssembly(_ id: UUID, done: Int64, total: Int64, speed: Double) {
-        guard let i = items.firstIndex(where: { $0.id == id }), assembling.contains(id) else { return }
-        items[i].progress = min(0.999, Double(done) / Double(total))
+        guard let i = items.firstIndex(where: { $0.id == id }), assembling.contains(id), items[i].state == .verifying else { return }
+        items[i].progress = max(items[i].progress, min(0.999, Double(done) / Double(total)))
         items[i].speedBytesPerSecond = speed
         items[i].estimatedSecondsRemaining = Int(Double(max(0, total - done)) / max(1, speed))
     }
@@ -1772,10 +2008,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
         } catch {
             try? fm.removeItem(at: stagingURL)
-            let detail = "\(error.localizedDescription) · origen presente: \(fm.fileExists(atPath: location.path)) · carpeta presente: \(fm.fileExists(atPath: stagingDirectory.path))"
+            let detail = L10n.t("\(error.localizedDescription) · origen presente: \(fm.fileExists(atPath: location.path)) · carpeta presente: \(fm.fileExists(atPath: stagingDirectory.path))", "\(error.localizedDescription) · source present: \(fm.fileExists(atPath: location.path)) · folder present: \(fm.fileExists(atPath: stagingDirectory.path))")
             Task { @MainActor in
                 if let info = self.taskInfo[downloadTask.taskIdentifier] {
-                    self.fail(info.itemID, reason: "No se pudo conservar el temporal de iOS: \(detail)")
+                    self.fail(info.itemID, reason: L10n.t("No se pudo conservar el temporal de iOS: \(detail)", "The iOS temporary file could not be kept: \(detail)"))
                 }
             }
             return
@@ -1794,7 +2030,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             let actual = ((try? FileManager.default.attributesOfItem(atPath: stagingURL.path)[.size]) as? NSNumber)?.int64Value ?? -1
             guard actual >= 0 else {
                 try? FileManager.default.removeItem(at: stagingURL)
-                self.fail(id, reason: "No se pudo leer el archivo conservado por iOS.")
+                self.fail(id, reason: L10n.t("No se pudo leer el archivo conservado por iOS.", "The file kept by iOS could not be read."))
                 return
             }
 
@@ -1818,34 +2054,35 @@ extension DownloadManager: URLSessionDownloadDelegate {
             if (self.segmentCountByID[id] ?? 1) > 1 {
                 guard status == 206 else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fallbackToSingle(id, reason: "HTTP \(status): el servidor no entregó contenido parcial.")
+                    self.fallbackToSingle(id, reason: L10n.t("HTTP \(status): el servidor no entregó contenido parcial.", "HTTP \(status): the server did not deliver partial content."))
                     return
                 }
                 guard !self.isHTMLResponse(downloadTask.response) && !self.isHTMLFile(at: stagingURL) else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "El servidor devolvió HTML en lugar del segmento. Puede requerir iniciar sesión, cookies o un enlace directo.")
+                    self.fail(id, reason: L10n.t("El servidor devolvió HTML en lugar del segmento. Puede requerir iniciar sesión, cookies o un enlace directo.", "The server returned HTML instead of the segment. It may require signing in, cookies, or a direct link."))
                     return
                 }
                 guard let range = self.segmentRangesByID[id]?[info.segment],
                       self.contentRangeMatches(downloadTask.response, start: range.0, end: range.1, total: self.expectedByID[id] ?? -1) else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fallbackToSingle(id, reason: "Content-Range no coincide con el segmento solicitado.")
+                    self.fallbackToSingle(id, reason: L10n.t("Content-Range no coincide con el segmento solicitado.", "Content-Range does not match the requested segment."))
                     return
                 }
                 if info.segment == 0 && !self.hasValidZipSignature(at: stagingURL, fileName: self.items[index].fileName) {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "El primer segmento no contiene la firma de un ZIP válido. El servidor probablemente entregó una página de error o un enlace incorrecto.")
+                    self.fail(id, reason: L10n.t("El primer segmento no contiene la firma de un ZIP válido. El servidor probablemente entregó una página de error o un enlace incorrecto.", "The first segment does not contain a valid ZIP signature. The server probably delivered an error page or a wrong link."))
                     return
                 }
-                if let tag = self.validators[id], (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag") != tag {
+                if let tag = self.validators[id],
+                   (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: self.validatorHeaders[id] ?? "ETag") != tag {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "No se pudo confirmar la identidad del segmento (ETag).")
+                    self.fail(id, reason: L10n.t("No se pudo confirmar la identidad del segmento (ETag).", "The segment identity (ETag) could not be confirmed."))
                     return
                 }
                 let requiredLength = range.1 - range.0 + 1
                 guard actual == requiredLength && expectedResponseLength == requiredLength else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "Segmento incompleto: se esperaban \(requiredLength) bytes y llegaron \(actual).")
+                    self.fail(id, reason: L10n.t("Segmento incompleto: se esperaban \(requiredLength) bytes y llegaron \(actual).", "Incomplete segment: expected \(requiredLength) bytes and got \(actual)."))
                     return
                 }
                 let part = self.segmentURL(id, info.segment)
@@ -1863,28 +2100,28 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.saveItems() // persist the completed range boundary before more work
                     self.finishIfReady(id)
                 } catch {
-                    self.fail(id, reason: "Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el segmento \(info.segment + 1): \(error.localizedDescription)")
+                    self.fail(id, reason: L10n.t("Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el segmento \(info.segment + 1): \(error.localizedDescription)", "Temporary file kept in Application Support: \(stagingURL.lastPathComponent). Segment \(info.segment + 1) could not be saved: \(error.localizedDescription)"))
                 }
             } else {
                 let expected = self.expectedByID[id] ?? (downloadTask.response?.expectedContentLength ?? -1)
                 guard status == 200 else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "El servidor respondió HTTP \(status) y no entregó el archivo completo.")
+                    self.fail(id, reason: L10n.t("El servidor respondió HTTP \(status) y no entregó el archivo completo.", "The server responded HTTP \(status) and did not deliver the complete file."))
                     return
                 }
                 guard !self.isHTMLResponse(downloadTask.response) && !self.isHTMLFile(at: stagingURL) else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "El servidor devolvió HTML (\(actual) bytes), no el archivo. Puede ser una página de error, bloqueo o inicio de sesión.")
+                    self.fail(id, reason: L10n.t("El servidor devolvió HTML (\(actual) bytes), no el archivo. Puede ser una página de error, bloqueo o inicio de sesión.", "The server returned HTML (\(actual) bytes), not the file. It may be an error page, a block, or a sign-in page."))
                     return
                 }
                 guard self.hasValidZipSignature(at: stagingURL, fileName: self.items[index].fileName) else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "El servidor entregó una respuesta que no es un ZIP válido. Probablemente es una página de error o un enlace de descarga incorrecto.")
+                    self.fail(id, reason: L10n.t("El servidor entregó una respuesta que no es un ZIP válido. Probablemente es una página de error o un enlace de descarga incorrecto.", "The server delivered a response that is not a valid ZIP. It is probably an error page or a wrong download link."))
                     return
                 }
                 guard expected > 0 && actual == expected else {
                     try? FileManager.default.removeItem(at: stagingURL)
-                    self.fail(id, reason: "Tamaño no verificado: servidor anunció \(expected) bytes y entregó \(actual). No se marcará como completado.")
+                    self.fail(id, reason: L10n.t("Tamaño no verificado: servidor anunció \(expected) bytes y entregó \(actual). No se marcará como completado.", "Unverified size: the server announced \(expected) bytes and delivered \(actual). It will not be marked as completed."))
                     return
                 }
                 let name = self.uniqueFileName(self.items[index].fileName)
@@ -1908,7 +2145,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.saveItems()
                     self.postCompletionNotification(for: id)
                 } catch {
-                    self.fail(id, reason: "Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el archivo final: \(error.localizedDescription)")
+                    self.fail(id, reason: L10n.t("Temporal conservado en Application Support: \(stagingURL.lastPathComponent). No se pudo guardar el archivo final: \(error.localizedDescription)", "Temporary file kept in Application Support: \(stagingURL.lastPathComponent). The final file could not be saved: \(error.localizedDescription)"))
                 }
             }
         }
@@ -1992,10 +2229,10 @@ final class PerformanceMonitor: ObservableObject {
         graph.append(value); if graph.count > 60 { graph.removeFirst() }
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: thermal = "Nominal"
-        case .fair: thermal = "Fair"
-        case .serious: thermal = "Serious"
-        case .critical: thermal = "Critical"
-        @unknown default: thermal = "Unknown"
+        case .fair: thermal = L10n.t("Moderado", "Fair")
+        case .serious: thermal = L10n.t("Grave", "Serious")
+        case .critical: thermal = L10n.t("Crítico", "Critical")
+        @unknown default: thermal = L10n.t("Desconocido", "Unknown")
         }
         available = UInt64(os_proc_available_memory())
         let now = ProcessInfo.processInfo.systemUptime
@@ -2029,6 +2266,23 @@ final class PerformanceMonitor: ObservableObject {
     var report: String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         let history = (try? encoder.encode(records)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-        return "TikiDownload 1.9.9\nProcess footprint: \(current) bytes\nSession sampled peak: \(peak) bytes\nThermal: \(thermal)\nHistory (shared process footprint, bytes):\n" + history
+        return L10n.t("TikiDownload 2.5.15\nHuella del proceso: \(current) bytes\nPico muestreado de la sesión: \(peak) bytes\nTérmico: \(thermal)\nHistorial (huella compartida del proceso, bytes):\n", "TikiDownload 2.5.15\nProcess footprint: \(current) bytes\nSession sampled peak: \(peak) bytes\nThermal: \(thermal)\nHistory (shared process footprint, bytes):\n") + history
     }
+}
+
+
+// Native assembly progress is emitted synchronously on the worker, not the UI thread.
+private final class RustAssemblyReporter {
+    private let report: (Int64) -> Void
+    private var last = Date.distantPast
+    init(_ report: @escaping (Int64) -> Void) { self.report = report }
+    func update(_ bytes: UInt64) -> Int32 {
+        let now = Date()
+        if now.timeIntervalSince(last) >= 0.5 { last = now; report(Int64(clamping: bytes)) }
+        return 1
+    }
+}
+private func rustAssemblyCallback(_ context: UnsafeMutableRawPointer?, _ bytes: UInt64, _ entries: Int32) -> Int32 {
+    guard let context else { return 0 }
+    return Unmanaged<RustAssemblyReporter>.fromOpaque(context).takeUnretainedValue().update(bytes)
 }

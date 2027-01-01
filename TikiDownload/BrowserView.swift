@@ -5,7 +5,7 @@ import WebKit
 final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
     let webView: WKWebView
-    @Published var title = "Nueva pestaña"
+    @Published var title = L10n.t("Nueva pestaña","New tab")
     @Published var addressText = ""
     @Published var isLoading = false
     @Published var canGoBack = false
@@ -41,7 +41,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         if let url = webView.url { addressText = url.absoluteString }
-        title = webView.title?.isEmpty == false ? (webView.title ?? "Pestaña") : (webView.url?.host ?? "Pestaña")
+        title = webView.title?.isEmpty == false ? (webView.title ?? L10n.t("Pestaña","Tab")) : (webView.url?.host ?? L10n.t("Pestaña","Tab"))
     }
     // Conserva la página que inició la navegación: es el Referer útil al
     // descargar desde una pestaña o ventana emergente.
@@ -131,7 +131,7 @@ final class BrowserStore: ObservableObject {
             tab.webView.stopLoading()
             tab.webView.load(URLRequest(url: URL(string: "about:blank")!))
             tab.addressText = ""
-            tab.title = "Nueva pestaña"
+            tab.title = L10n.t("Nueva pestaña","New tab")
             return
         }
         let wasSelected = selectedID == tab.id
@@ -195,7 +195,7 @@ struct BrowserView: View {
                         store.returnToParent(of: selected)
                     }
                 } label: {
-                    Label("Volver a la página original", systemImage: "arrow.uturn.backward")
+                    Label(settings.text("Volver a la página original","Back to the original page"), systemImage: "arrow.uturn.backward")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(settings.foreground)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -203,7 +203,7 @@ struct BrowserView: View {
                         .modifier(BrowserGlassSurface(radius: 14, tint: accent.opacity(0.23)))
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Regresa a la pestaña que abrió esta ventana")
+                .accessibilityHint(settings.text("Regresa a la pestaña que abrió esta ventana","Returns to the tab that opened this window"))
             }
 
             if !store.tabs.isEmpty {

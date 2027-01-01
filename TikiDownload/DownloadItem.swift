@@ -1,5 +1,25 @@
 import Foundation
 
+/// Bilingual helper. Reads the same persisted choice as AppSettings
+/// ("auto" / "en" / "es" under td.language) so non-View code
+/// (DownloadManager, archive, torrent, uploads) speaks the chosen language.
+/// Only user-visible text goes through here; download logic is untouched.
+enum L10n {
+    static var effectiveLanguage: String {
+        switch UserDefaults.standard.string(forKey: "td.language") ?? "auto" {
+        case "en": return "en"
+        case "es": return "es"
+        default:
+            let preferred = Locale.preferredLanguages.first ?? "en"
+            return preferred.lowercased().hasPrefix("es") ? "es" : "en"
+        }
+    }
+    static var isEnglish: Bool { effectiveLanguage == "en" }
+    static func t(_ spanish: String, _ english: String) -> String {
+        isEnglish ? english : spanish
+    }
+}
+
 struct DownloadItem: Identifiable, Codable {
     enum State: String, Codable {
         case queued, downloading, paused, verifying, completed, failed
@@ -32,19 +52,19 @@ struct DownloadItem: Identifiable, Codable {
     }
 
     var formattedSpeed: String {
-        guard let speed = speedBytesPerSecond, speed > 0 else { return "Calculando velocidad…" }
+        guard let speed = speedBytesPerSecond, speed > 0 else { return L10n.t("Calculando velocidad…", "Calculating speed…") }
         return ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
     }
 
     var formattedETA: String {
-        guard let seconds = estimatedSecondsRemaining else { return "Calculando tiempo…" }
-        if seconds <= 0 { return "Casi listo" }
+        guard let seconds = estimatedSecondsRemaining else { return L10n.t("Calculando tiempo…", "Calculating time…") }
+        if seconds <= 0 { return L10n.t("Casi listo", "Almost done") }
         let hours = seconds / 3600
         let minutes = (seconds % 3600) / 60
         let remainingSeconds = seconds % 60
-        if hours > 0 { return "Quedan \(hours) h \(minutes) min" }
-        if minutes > 0 { return "Quedan \(minutes) min \(remainingSeconds) s" }
-        return "Quedan \(remainingSeconds) s"
+        if hours > 0 { return L10n.t("Quedan \(hours) h \(minutes) min", "\(hours) h \(minutes) min left") }
+        if minutes > 0 { return L10n.t("Quedan \(minutes) min \(remainingSeconds) s", "\(minutes) min \(remainingSeconds) s left") }
+        return L10n.t("Quedan \(remainingSeconds) s", "\(remainingSeconds) s left")
     }
 
     var formattedProgress: String {

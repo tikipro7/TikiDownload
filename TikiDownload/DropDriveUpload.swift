@@ -67,9 +67,9 @@ final class DropDriveUploadClient {
     }
 
     private func check(_ response: URLResponse, phase: String) throws -> HTTPURLResponse {
-        guard let http = response as? HTTPURLResponse else { throw DropDriveError("DropDrive: respuesta inválida (\(phase)).") }
+        guard let http = response as? HTTPURLResponse else { throw DropDriveError(L10n.t("DropDrive: respuesta inválida (\(phase)).","DropDrive: invalid response (\(phase)).")) }
         guard (200..<300).contains(http.statusCode) else {
-            let detail = http.statusCode == 401 ? "Token de cuenta inválido." : "HTTP \(http.statusCode)"
+            let detail = http.statusCode == 401 ? L10n.t("Token de cuenta inválido.","Invalid account token.") : "HTTP \(http.statusCode)"
             throw DropDriveError("DropDrive: \(detail) (\(phase)).", status: http.statusCode, retryAfter: retryAfter(http))
         }
         return http
@@ -87,7 +87,7 @@ final class DropDriveUploadClient {
         _ = try check(response, phase: path)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               json["error"] == nil, (json["success"] as? Bool) != false else {
-            throw DropDriveError("DropDrive rechazó la operación (\(path)).")
+            throw DropDriveError(L10n.t("DropDrive rechazó la operación (\(path)).","DropDrive rejected the operation (\(path))."))
         }
         return json
     }
@@ -95,7 +95,7 @@ final class DropDriveUploadClient {
     private func safeURL(_ raw: String?) throws -> URL {
         guard let raw, let url = URL(string: raw), url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
-            throw DropDriveError("DropDrive devolvió una dirección HTTPS inválida.")
+            throw DropDriveError(L10n.t("DropDrive devolvió una dirección HTTPS inválida.","DropDrive returned an invalid HTTPS address."))
         }
         return url
     }
@@ -113,7 +113,7 @@ final class DropDriveUploadClient {
         guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: destination.deletingLastPathComponent().path),
               let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value,
               free >= 512 * 1024 * 1024, length <= free - 512 * 1024 * 1024 else {
-            throw DropDriveError("Espacio insuficiente para preparar el siguiente segmento.")
+            throw DropDriveError(L10n.t("Espacio insuficiente para preparar el siguiente segmento.","Insufficient storage to prepare the next part."))
         }
         try? FileManager.default.removeItem(at: destination)
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else { throw URLError(.cannotCreateFile) }
@@ -130,7 +130,7 @@ final class DropDriveUploadClient {
                 while remaining > 0 {
                     try Task.checkCancellation()
                     guard let data = try input.read(upToCount: Int(min(remaining, 1024 * 1024))), !data.isEmpty else {
-                        throw DropDriveError("El archivo original cambió o está incompleto durante la lectura.")
+                        throw DropDriveError(L10n.t("El archivo original cambió o está incompleto durante la lectura.","The original file changed or is incomplete while reading."))
                     }
                     try output.write(contentsOf: data)
                     remaining -= Int64(data.count)
@@ -150,7 +150,7 @@ final class DropDriveUploadClient {
         if storage { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
         let (_, response) = try await dataSession.upload(for: request, fromFile: file,
                                                          delegate: DropDriveTransferDelegate(progress))
-        return try check(response, phase: "envío de segmento")
+        return try check(response, phase: L10n.t("envío de segmento","part upload"))
     }
 
     private func retryable(_ error: Error) -> Bool {
@@ -176,30 +176,30 @@ final class DropDriveUploadClient {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
-        throw DropDriveError("DropDrive: límite de reintentos.")
+        throw DropDriveError(L10n.t("DropDrive: límite de reintentos.","DropDrive: retry limit reached."))
     }
 
     func upload(source: URL, name: String, size: Int64, token: String,
                 progress: @escaping (Int64) -> Void) async throws -> URL {
         guard token.count == 16, token.utf8.count == 16,
               !token.contains(where: { $0.isWhitespace || $0.isNewline }), size > 0 else {
-            throw DropDriveError("Necesitas tu token de cuenta DropDrive de 16 caracteres y un archivo no vacío.")
+            throw DropDriveError(L10n.t("Necesitas tu token de cuenta DropDrive de 16 caracteres y un archivo no vacío.","You need your 16-character DropDrive account token and a non-empty file."))
         }
         let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
         let stagedSize = (attributes[.size] as? NSNumber)?.int64Value
-        guard stagedSize == size else { throw DropDriveError("El archivo temporal no tiene el tamaño esperado.") }
+        guard stagedSize == size else { throw DropDriveError(L10n.t("El archivo temporal no tiene el tamaño esperado.","The temporary file does not have the expected size.")) }
         let config = try await retry { try await self.api("api/config", token: token) }
         if let limit = config["maxFileSizeGB"] as? NSNumber,
            limit.doubleValue > 0, Double(size) > limit.doubleValue * 1024 * 1024 * 1024 {
-            throw DropDriveError("El archivo supera el límite actual de DropDrive.")
+            throw DropDriveError(L10n.t("El archivo supera el límite actual de DropDrive.","The file exceeds the current DropDrive limit."))
         }
         let configured = integer(config["chunkSize"]) ?? 100_000_000
-        guard configured > 0 else { throw DropDriveError("Tamaño de segmento inválido.") }
+        guard configured > 0 else { throw DropDriveError(L10n.t("Tamaño de segmento inválido.","Invalid part size.")) }
         let initBody: [String: Any] = ["fileName": name, "fileSize": size,
                                       "totalChunks": partCount(size: size, partSize: configured)]
         // Initialization is not documented as idempotent.
         let info = try await api("api/upload/init", token: token, body: initBody)
-        guard let id = info["sessionId"] as? String, !id.isEmpty else { throw DropDriveError("DropDrive no devolvió una sesión.") }
+        guard let id = info["sessionId"] as? String, !id.isEmpty else { throw DropDriveError(L10n.t("DropDrive no devolvió una sesión.","DropDrive did not return a session.")) }
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
         var directoryValues = URLResourceValues(); directoryValues.isExcludedFromBackup = true
         var mutableTemporaryDirectory = temporaryDirectory
@@ -209,7 +209,7 @@ final class DropDriveUploadClient {
 
         if info["uploadBackend"] as? String == "s3" {
             guard let uploadToken = info["uploadToken"] as? String, !uploadToken.isEmpty else {
-                throw DropDriveError("DropDrive no devolvió el token de subida.")
+                throw DropDriveError(L10n.t("DropDrive no devolvió el token de subida.","DropDrive did not return the upload token."))
             }
             let sessionBody: [String: Any] = ["sessionId": id, "uploadToken": uploadToken]
             var completionAttempted = false
@@ -228,7 +228,7 @@ final class DropDriveUploadClient {
                 let count = single ? 1 : (integer(info["partCount"]) ?? 0)
                 guard partSize > 0, count > 0, count <= 10_000,
                       count == partCount(size: size, partSize: partSize) else {
-                    throw DropDriveError("Configuración S3 incompatible.")
+                    throw DropDriveError(L10n.t("Configuración S3 incompatible.","Incompatible S3 configuration."))
                 }
                 var entries: [[String: Any]] = []
                 var offset: Int64 = 0
@@ -256,7 +256,7 @@ final class DropDriveUploadClient {
                             progress(start + min(length, max(0, sent)))
                         }
                         guard let etag = response.value(forHTTPHeaderField: "ETag"), !etag.isEmpty else {
-                            throw DropDriveError("S3 no devolvió el ETag del segmento.")
+                            throw DropDriveError(L10n.t("S3 no devolvió el ETag del segmento.","S3 did not return the part ETag."))
                         }
                         return etag
                     }
@@ -267,7 +267,7 @@ final class DropDriveUploadClient {
                 var completion = sessionBody; completion["parts"] = entries
                 completionAttempted = true
                 let result = try await retry { try await self.api("api/upload/s3-complete", token: token, body: completion) }
-                guard result["complete"] as? Bool == true else { throw DropDriveError("DropDrive no confirmó el almacenamiento S3.") }
+                guard result["complete"] as? Bool == true else { throw DropDriveError(L10n.t("DropDrive no confirmó el almacenamiento S3.","DropDrive did not confirm S3 storage.")) }
                 heartbeat.cancel()
                 return try await publish(sessionBody, token: token)
             } catch {
@@ -286,7 +286,7 @@ final class DropDriveUploadClient {
         let server = try safeURL(info["storageServerUrl"] as? String)
         let chunk = integer(info["chunkSize"]) ?? configured
         guard chunk > 0, chunk == configured else {
-            throw DropDriveError("El tamaño de segmento del nodo no coincide con la configuración; reintenta.")
+            throw DropDriveError(L10n.t("El tamaño de segmento del nodo no coincide con la configuración; reintenta.","The node part size does not match the configuration; try again."))
         }
         let count = partCount(size: size, partSize: chunk)
         var offset: Int64 = 0
@@ -298,9 +298,9 @@ final class DropDriveUploadClient {
             else { try createPart(source: source, destination: partFile, offset: offset, length: length); file = partFile }
             let start = offset
             let endpoint = server.appendingPathComponent("files").appendingPathComponent(id).appendingPathComponent(String(index))
-            guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { throw DropDriveError("Nodo inválido.") }
+            guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { throw DropDriveError(L10n.t("Nodo inválido.","Invalid node.")) }
             if index == count - 1 { components.queryItems = [URLQueryItem(name: "last", value: "1")] }
-            guard let url = components.url else { throw DropDriveError("Nodo inválido.") }
+            guard let url = components.url else { throw DropDriveError(L10n.t("Nodo inválido.","Invalid node.")) }
             // Storage-node requests are not guaranteed idempotent; never replay blindly.
             _ = try await sendPart(url: url, file: file, method: "POST", storage: true) { sent in
                 progress(start + min(length, max(0, sent)))
@@ -321,6 +321,6 @@ final class DropDriveUploadClient {
            code.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil {
             return Self.base.appendingPathComponent("d").appendingPathComponent(code)
         }
-        throw DropDriveError("DropDrive no devolvió un enlace de descarga válido.")
+        throw DropDriveError(L10n.t("DropDrive no devolvió un enlace de descarga válido.","DropDrive did not return a valid download link."))
     }
 }
